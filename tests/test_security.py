@@ -68,6 +68,41 @@ class TestCredentialSafety(unittest.TestCase):
 
 
 class TestDoS(unittest.TestCase):
+    def test_join_and_part_respect_exhausted_budget(self):
+        for command in ("JOIN #15", "PART #15"):
+            with self.subTest(command=command):
+                inst = make_logged_inst()
+                add_channel(inst, 15)
+                inst.user.command_timestamps = [1000] * config.MAX_COMMANDS_PER_SECOND
+                with mock.patch('time.time', return_value=1000), \
+                        mock.patch.object(inst.api, 'join') as join, \
+                        mock.patch.object(inst.api, 'part') as part:
+                    inst.feed(command + "\r\n")
+                join.assert_not_called()
+                part.assert_not_called()
+                self.assertTrue(inst.in_channel(15))
+                self.assertIn("Rate limit exceeded", sent(inst))
+
+    def test_part_requires_login_and_membership(self):
+        for logged_in, expected in ((False, "444"), (True, "442")):
+            with self.subTest(logged_in=logged_in):
+                inst = make_inst()
+                inst.user.login = logged_in
+                with mock.patch.object(inst.api, 'part') as part:
+                    inst.feed("PART #15\r\n")
+                part.assert_not_called()
+                self.assertIn(f" {expected} ", sent(inst))
+
+    def test_disconnect_cleanup_ignores_command_budget(self):
+        inst = make_logged_inst()
+        add_channel(inst, 15)
+        inst.user.command_timestamps = [1000] * config.MAX_COMMANDS_PER_SECOND
+        with mock.patch('time.time', return_value=1000), \
+                mock.patch.object(inst.api, 'part') as part:
+            inst.part_channel(15, notify_client=False)
+        part.assert_called_once_with(15)
+        self.assertFalse(inst.in_channel(15))
+
     def test_per_ip_connection_rate_limit(self):
         ip = "203.0.113.44"
         state.connection_log.pop(ip, None)

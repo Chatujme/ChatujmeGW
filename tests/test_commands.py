@@ -28,6 +28,16 @@ class TestPartCrash(unittest.TestCase):
 
 
 class TestJoin(unittest.TestCase):
+    def test_join_batch_charges_each_room(self):
+        inst = make_logged_inst()
+        room_ids = range(1, config.MAX_COMMANDS_PER_SECOND + 3)
+        line = "JOIN " + ",".join(f"#{room}" for room in room_ids)
+        with mock.patch('time.time', return_value=1000), \
+                mock.patch.object(inst, 'join_channel') as joined:
+            inst.feed(line + "\r\n")
+        self.assertEqual(joined.call_count, config.MAX_COMMANDS_PER_SECOND)
+        self.assertIn("Rate limit exceeded", sent(inst))
+
     def test_join_requires_login(self):
         inst = make_inst()
         inst.feed("JOIN #15\r\n")
@@ -291,6 +301,23 @@ class TestSmiles(unittest.TestCase):
 
 
 class TestMisc(unittest.TestCase):
+    def test_ping_before_login_replies_without_upstream_request(self):
+        inst = make_inst()
+        with mock.patch.object(inst.api, 'ping') as ping:
+            inst.feed("PING :probe\r\n")
+        ping.assert_not_called()
+        self.assertIn(" PONG ", sent(inst))
+
+    def test_ping_flood_keeps_pong_but_limits_upstream(self):
+        inst = make_logged_inst()
+        count = config.MAX_COMMANDS_PER_SECOND + 5
+        with mock.patch('time.time', return_value=1000), \
+                mock.patch.object(inst.api, 'ping') as ping:
+            for _ in range(count):
+                inst.feed("PING :probe\r\n")
+        self.assertEqual(ping.call_count, config.MAX_COMMANDS_PER_SECOND)
+        self.assertEqual(sent(inst).count(" PONG "), count)
+
     def test_unknown_command(self):
         inst = make_logged_inst()
         inst.feed("FOOBAR x\r\n")

@@ -10,6 +10,8 @@ from ..numerics import MOTD_LINES
 def ping(sess, parts, line):
     token = parts[1] if len(parts) >= 2 else sess.server_name
     sess.send_raw(f":{sess.server_name} PONG {sess.server_name} :{token}\r\n")
+    if not sess.user.login or not sess.command_allowed():
+        return
     try:
         sess.api.ping()
     except Exception:

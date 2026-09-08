@@ -19,6 +19,9 @@ def join(sess, parts, line):
         if not validate_room_id(channel_id):
             sess.send_numeric(numerics.ERR_NOSUCHCHANNEL, f"#{channel_id} :Invalid room ID")
             continue
+        if not sess.command_allowed():
+            sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :Rate limit exceeded. Slow down.\r\n")
+            break
         sess.join_channel(channel_id)
 
 
@@ -26,9 +29,15 @@ def part(sess, parts, line):
     if len(parts) < 2:
         sess.send_numeric(numerics.ERR_NEEDMOREPARAMS, "PART :Not enough parameters")
         return
+    if not sess.user.login:
+        sess.send_numeric(numerics.ERR_NOLOGIN, ":You have not registered")
+        return
     room_id = parts[1].lstrip('#')
     if not validate_room_id(room_id):
         sess.send_numeric(numerics.ERR_NOSUCHCHANNEL, f"#{room_id} :Invalid room ID")
+        return
+    if not sess.in_channel(room_id):
+        sess.send_numeric("442", f"#{room_id} :You're not on that channel")
         return
     sess.part_channel(room_id)
 

@@ -37,4 +37,4 @@ HANDLERS = {
 }
 
 # Commands that hit the Chatujme API and are subject to the per-connection rate limit
-RATE_LIMITED = frozenset({"LIST", "WHO", "WHOIS", "NAMES", "TOPIC"})
+RATE_LIMITED = frozenset({"LIST", "WHO", "WHOIS", "NAMES", "TOPIC", "PART"})
