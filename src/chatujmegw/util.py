@@ -50,6 +50,9 @@ def sanitize_log(text):
     # PASS may legitimately carry spaces (RFC trailing param) - mask the whole rest
     # of the line, not just the first token
     text = re.sub(r'(?i)\bPASS\b\s+.*', 'PASS ***', text)
+    text = re.sub(
+        r'(?i)\b((?:(?:NS|NICKSERV)\s+:?|(?:PRIVMSG|NOTICE)\s+NICKSERV(?:@\S+)?\s+:?)'
+        r'(?:IDENTIFY|ID|REGISTER)\b)\s+.*', r'\1 ***', text)
     # Mask tokens and session IDs (form and JSON shapes)
     text = re.sub(r'token=[^&\s"\']+', 'token=***', text, flags=re.IGNORECASE)
     text = re.sub(r'"(?:token|sessionId|session_id|access_token)"\s*:\s*"[^"]+"',

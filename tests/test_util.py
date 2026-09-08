@@ -27,6 +27,19 @@ class TestSanitizers(unittest.TestCase):
     def test_sanitize_log_masks_pass_command(self):
         self.assertNotIn("secret", sanitize_log("PASS secret"))
 
+    def test_sanitize_log_masks_nickserv_credentials(self):
+        for prefix in (
+                "NS IDENTIFY", "NICKSERV IDENTIFY", "ns id",
+                "PRIVMSG NickServ :IDENTIFY", "PRIVMSG NickServ :REGISTER",
+                "NOTICE NickServ@services :IDENTIFY"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(sanitize_log(f"<< {prefix} :secret phrase"),
+                                 f"<< {prefix} ***")
+
+    def test_sanitize_log_preserves_nickserv_help(self):
+        text = "<< PRIVMSG NickServ :HELP IDENTIFY"
+        self.assertEqual(sanitize_log(text), text)
+
     def test_sanitize_log_masks_tokens_and_cookies(self):
         self.assertNotIn("abc123", sanitize_log("token=abc123"))
         self.assertNotIn("sid=42", sanitize_log("Cookie: sid=42"))
