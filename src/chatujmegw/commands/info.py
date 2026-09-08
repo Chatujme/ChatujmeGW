@@ -8,7 +8,10 @@ from ..numerics import MOTD_LINES
 
 
 def ping(sess, parts, line):
-    token = parts[1] if len(parts) >= 2 else sess.server_name
+    parameters = line.partition(' ')[2].lstrip(' ')
+    token = parameters[1:] if parameters.startswith(':') else parameters.partition(' ')[0]
+    if not parameters:
+        token = sess.server_name
     sess.send_raw(f":{sess.server_name} PONG {sess.server_name} :{token}\r\n")
     if not sess.user.login or not sess.command_allowed():
         return
@@ -19,7 +22,10 @@ def ping(sess, parts, line):
 
 
 def pong(sess, parts, line):
-    # Track PONG for timeout detection
+    _, separator, trailing = line.partition(' :')
+    token = trailing if separator else parts[-1] if len(parts) >= 2 else None
+    if token is None or token != sess.user.pending_ping_token:
+        return
     sess.user.last_pong_received = time.time()
     sess.user.pending_ping_token = None
 

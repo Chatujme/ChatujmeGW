@@ -371,7 +371,7 @@ class ClientSession:
 
         lines = data.replace("\r\n", "\n").split("\n")
         for line in lines:
-            line = line.strip()
+            line = line.lstrip()
             if not line:
                 continue
 

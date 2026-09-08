@@ -301,6 +301,35 @@ class TestSmiles(unittest.TestCase):
 
 
 class TestMisc(unittest.TestCase):
+    def test_ping_echoes_token_without_its_parameter_marker(self):
+        for parameters, token in (
+                ('verification', 'verification'), (':verification', 'verification'),
+                (':verification with spaces', 'verification with spaces'),
+                (':verification with spaces  ', 'verification with spaces  '),
+                ('::verification', ':verification')):
+            with self.subTest(parameters=parameters):
+                inst = make_inst()
+                inst.feed(f"PING {parameters}\r\n")
+                self.assertEqual(sent(inst),
+                                 f":{inst.server_name} PONG {inst.server_name} :{token}\r\n")
+
+    def test_pong_only_confirms_matching_pending_token(self):
+        for parameters in ('wrong-token', ':wrong-token', 'server :wrong-token', ''):
+            with self.subTest(parameters=parameters):
+                inst = make_inst()
+                inst.ping_keepalive(1000)
+                inst.feed(f"PONG {parameters}\r\n")
+                self.assertEqual(inst.user.pending_ping_token, '1000')
+                self.assertFalse(inst.ping_keepalive(1120))
+
+    def test_pong_accepts_matching_token_with_optional_server(self):
+        for parameters in ('1000', ':1000', 'server :1000'):
+            with self.subTest(parameters=parameters):
+                inst = make_inst()
+                inst.ping_keepalive(1000)
+                inst.feed(f"PONG {parameters}\r\n")
+                self.assertIsNone(inst.user.pending_ping_token)
+
     def test_ping_before_login_replies_without_upstream_request(self):
         inst = make_inst()
         with mock.patch.object(inst.api, 'ping') as ping:
