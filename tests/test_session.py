@@ -1,3 +1,5 @@
+import socket
+import threading
 import unittest
 from unittest import mock
 
@@ -122,6 +124,7 @@ class TestGhost(unittest.TestCase):
         # session's cleanup would part the channels the new session just joined
         from chatujmegw import state
         old = make_logged_inst()
+        old.parent.socket = mock.Mock(spec=socket.socket)
         add_channel(old, 15)
         new = make_logged_inst()
         state.active_connections['test2'] = old.parent
@@ -135,6 +138,66 @@ class TestGhost(unittest.TestCase):
             self.assertIs(state.active_connections['test2'], new.parent)
         finally:
             state.active_connections.pop('test2', None)
+
+    def test_ghost_does_not_wait_for_old_send_lock(self):
+        from chatujmegw import state
+        old = make_logged_inst('userold')
+        new = make_logged_inst('userold')
+        old_socket, peer = socket.socketpair()
+        old.parent.socket = old_socket
+        old.socket = old_socket
+        old.send_lock.acquire()
+        state.active_connections['userold'] = old.parent
+        finished = threading.Event()
+
+        def join():
+            try:
+                new.join_channel('15')
+            finally:
+                finished.set()
+
+        worker = threading.Thread(target=join, daemon=True)
+        try:
+            with mock.patch.object(new.api, 'join',
+                                   return_value={'code': 200, 'id': 15, 'nazev': 'R', 'topic': 'T'}), \
+                    mock.patch.object(new.api, 'get_users', return_value='[]'):
+                worker.start()
+                self.assertTrue(finished.wait(1), 'JOIN waited for the old send lock')
+            self.assertTrue(new.in_channel(15))
+            self.assertIs(state.active_connections['userold'], new.parent)
+            peer.settimeout(1)
+            self.assertEqual(peer.recv(1), b'')
+        finally:
+            old.send_lock.release()
+            worker.join(2)
+            old_socket.close()
+            peer.close()
+            state.active_connections.pop('userold', None)
+
+    def test_ghost_socket_shutdown_runs_outside_registry_lock(self):
+        from chatujmegw import state
+        old = make_logged_inst('userold')
+        new = make_logged_inst('userold')
+        old.parent.socket = mock.Mock(spec=socket.socket)
+        state.active_connections['userold'] = old.parent
+        lock_available = []
+
+        def shutdown(_how):
+            acquired = state.active_connections_lock.acquire(blocking=False)
+            lock_available.append(acquired)
+            if acquired:
+                state.active_connections_lock.release()
+
+        old.parent.socket.shutdown.side_effect = shutdown
+        try:
+            with mock.patch.object(new.api, 'join',
+                                   return_value={'code': 200, 'id': 15, 'nazev': 'R', 'topic': 'T'}), \
+                    mock.patch.object(new.api, 'get_users', return_value='[]'):
+                new.join_channel('15')
+            self.assertEqual(lock_available, [True])
+            old.parent.socket.close.assert_called_once()
+        finally:
+            state.active_connections.pop('userold', None)
 
 
 class TestSendRaw(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 import http.cookiejar
 import json
+import socket
 import threading
 import time
 import traceback as tb
@@ -281,25 +282,25 @@ class ClientSession:
             with state.active_connections_lock:
                 old_handler = state.active_connections.get(nick_lower)
                 if old_handler is not None and old_handler is not self.parent:
-                    log(f"[GHOST] Killing old connection for {self.user.nick} (new JOIN from {self.address})")
-                    try:
-                        old_handler.instance.send_raw(
-                            f"ERROR :Closing link: {self.user.nick} (Overridden by new connection)\r\n"
-                        )
-                    except Exception:
-                        pass
                     old_handler.running = False
                     if old_handler.instance:
                         old_handler.instance.connection = False
                         # Old cleanup must not part channels the new session is (re)joining
                         old_handler.instance.channels = []
-                    try:
-                        # Close the socket so the old thread's blocking recv exits now,
-                        # not after the 300s timeout
-                        old_handler.socket.close()
-                    except Exception:
-                        pass
                 state.active_connections[nick_lower] = self.parent
+
+            if old_handler is not None and old_handler is not self.parent:
+                log(f"[GHOST] Closing old connection for {self.user.nick} (new JOIN from {self.address})")
+                # A slow peer may hold send_lock for 300s; never wait for it while
+                # replacing a session. shutdown also wakes its blocking recv.
+                try:
+                    old_handler.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    old_handler.socket.close()
+                except OSError:
+                    pass
 
             members = self.fetch_channel_members(channel_id)
             names = " ".join([f"{self.membership_prefix(m)}{self.field(m['nick'])}" for m in members])
