@@ -19,18 +19,35 @@ from .util import log, fatal_error_pause
 class ClientConnection(threading.Thread):
     PROBE_THRESHOLD = 5  # Connections shorter than 5s are considered probes
 
-    def __init__(self, sock, address):
+    def __init__(self, sock, address, ssl_context=None):
         threading.Thread.__init__(self)
         self.socket = sock
         self.address = address
+        self.ssl_context = ssl_context
         self.running = True
         self.daemon = True
         self.instance = None  # Set in run(), used by ghost mechanism
         self.connect_time = time.time()  # Track connection start for probe detection
+        self.login_deadline = time.monotonic() + config.LOGIN_TIMEOUT
         self.received_data = False  # did the client ever send anything (vs silent probe)
         self.recv_buffer = b""  # Security: raw byte buffer (decode per complete line)
 
     def run(self):
+        try:
+            if self.ssl_context is not None:
+                self.socket = self.ssl_context.wrap_socket(
+                    self.socket, server_side=True, do_handshake_on_connect=False)
+                self.socket.settimeout(max(0.001, self.login_deadline - time.monotonic()))
+                self.socket.do_handshake()
+                # TLS exchanges bytes even when the client sends no IRC command.
+                self.received_data = True
+            self._serve()
+        except OSError as e:
+            log(f"Connection from {self.address[0]} closed: {e}")
+        finally:
+            self.socket.close()
+
+    def _serve(self):
         log(f"Connection accepted from {self.address[0]}")
         instance = ClientSession(self.socket, self.address[0], self)
         self.instance = instance  # Store for ghost mechanism
@@ -38,6 +55,12 @@ class ClientConnection(threading.Thread):
 
         while self.running:
             try:
+                if not instance.user.login:
+                    remaining = self.login_deadline - time.monotonic()
+                    if remaining <= 0:
+                        log(f"[TIMEOUT] {self.address[0]} did not log in within {config.LOGIN_TIMEOUT}s")
+                        break
+                    self.socket.settimeout(remaining)
                 # Security: Read in smaller chunks. Buffer raw bytes and decode only
                 # complete lines, so a multibyte UTF-8 char split across two recv()
                 # chunks is not corrupted into replacement characters.
@@ -46,11 +69,7 @@ class ClientConnection(threading.Thread):
                     # Connection closed
                     break
 
-                # Security: don't let unauthenticated clients hold a slot/thread for
-                # the full 300s socket timeout (pre-auth slowloris). PING keepalive
-                # only starts after login, so bound the login phase separately.
-                if chunk:
-                    self.received_data = True
+                self.received_data = True
 
                 self.recv_buffer += chunk
 
@@ -62,6 +81,9 @@ class ClientConnection(threading.Thread):
 
                 # Process complete lines only
                 while b'\n' in self.recv_buffer:
+                    if not instance.user.login and time.monotonic() >= self.login_deadline:
+                        self.running = False
+                        break
                     n_pos = self.recv_buffer.find(b'\n')
                     raw_line = self.recv_buffer[:n_pos].rstrip(b'\r')
                     self.recv_buffer = self.recv_buffer[n_pos + 1:]
@@ -78,11 +100,6 @@ class ClientConnection(threading.Thread):
                         break
 
             except socket.timeout:
-                # Drop connections that never authenticated within the login window
-                # instead of holding a slot for the full socket timeout
-                if not instance.user.login and (time.time() - self.connect_time) >= config.LOGIN_TIMEOUT:
-                    log(f"[TIMEOUT] {self.address[0]} did not log in within {config.LOGIN_TIMEOUT}s")
-                    break
                 continue
             except Exception as e:
                 log(f"Connection from {self.address[0]} closed: {e}")
@@ -132,10 +149,6 @@ class ClientConnection(threading.Thread):
             refund_connection(self.address[0])
 
         log(f"Connection from {self.address[0]} closed.")
-        try:
-            self.socket.close()
-        except Exception:
-            pass
 
 
 def create_server_socket(bind_addr, port, description=""):
@@ -247,35 +260,18 @@ def main():
                     except BlockingIOError:
                         continue
 
-                    port, use_ssl = socket_info[server_socket]
+                    _, use_ssl = socket_info[server_socket]
 
                     # Security: Check rate limit per IP
                     if not allow_connection(address[0]):
                         log(f"[SECURITY] Rate limit exceeded for {address[0]}, rejecting connection")
                         try:
-                            connection.send(b"ERROR :Too many connections from your IP. Try again later.\r\n")
-                        except Exception:
+                            if not use_ssl:
+                                connection.send(b"ERROR :Too many connections from your IP. Try again later.\r\n")
+                        except OSError:
                             pass
                         connection.close()
                         continue
-
-                    # Wrap connection with SSL if this socket requires it. Bound the
-                    # handshake first: a stalled TLS handshake would otherwise block
-                    # the whole accept loop (no new clients accepted) since it runs
-                    # inline here.
-                    if use_ssl and ssl_context:
-                        try:
-                            connection.settimeout(config.LOGIN_TIMEOUT)
-                            connection = ssl_context.wrap_socket(connection, server_side=True)
-                            if config.DEBUG:
-                                log(f"[SSL] Secure connection established with {address[0]}:{port}")
-                        except (ssl.SSLError, socket.timeout, OSError) as e:
-                            log(f"[SSL] Handshake failed for {address[0]}: {e}")
-                            try:
-                                connection.close()
-                            except Exception:
-                                pass
-                            continue
 
                     # Short timeout until the client logs in (bounds pre-auth
                     # slowloris); ClientConnection raises it after a successful login
@@ -285,13 +281,14 @@ def main():
                         # state.threads also holds one MessagePoller thread per logged-in user)
                         client_count = sum(1 for t in state.threads if isinstance(t, ClientConnection))
                         if client_count < config.MAX_CLIENTS:
-                            handler = ClientConnection(connection, address)
+                            handler = ClientConnection(connection, address, ssl_context if use_ssl else None)
                             state.threads.append(handler)
                         else:
                             log(f"[SECURITY] Max connections reached, rejecting {address[0]}")
                             try:
-                                connection.send(b"ERROR :Server is full. Try again later.\r\n")
-                            except Exception:
+                                if not use_ssl:
+                                    connection.send(b"ERROR :Server is full. Try again later.\r\n")
+                            except OSError:
                                 pass
                             connection.close()
                             continue
