@@ -1,4 +1,6 @@
+import socket
 import unittest
+from unittest import mock
 
 from chatujmegw.poller import MessagePoller
 
@@ -91,6 +93,16 @@ class TestOutboundSanitize(unittest.TestCase):
         self.assertNotIn("\nKICK", out)
         self.assertEqual(len([l for l in out.split("\r\n") if l]), 1)
 
+    def test_null_idle_time_does_not_stop_message_delivery(self):
+        poller, inst, room = make_poller()
+        room.first_load = False
+        self._run_one_pass(inst, poller, {
+            "mess": [{"id": 5, "typ": 0, "nick": "member",
+                      "zprava": "hello", "komu": ""}],
+            "sayAgo": None})
+        self.assertIn("PRIVMSG #15 :hello", sent(inst))
+        self.assertEqual(room.say_ago_seconds, 0)
+
     def test_crlf_in_api_nick_cannot_inject(self):
         poller, inst, room = make_poller()
         room.first_load = False
@@ -108,3 +120,31 @@ class TestOutboundSanitize(unittest.TestCase):
         out = sent(inst)
         self.assertIn("NOTICE #15 :Místnost byla uzamčena", out)
         self.assertNotIn("19:10:13", out)
+
+
+class TestIdleConnection(unittest.TestCase):
+    def test_no_rooms_still_sends_ping(self):
+        inst = make_logged_inst()
+        poller = MessagePoller(inst)
+        with mock.patch('time.time', return_value=1000), \
+                mock.patch('time.sleep', side_effect=lambda _: setattr(poller, 'running', False)):
+            poller.run()
+        self.assertIn("PING :1000", sent(inst))
+
+    def test_pong_timeout_after_last_part_shuts_down_socket(self):
+        poller, inst, room = make_poller()
+        with mock.patch.object(inst.api, 'part'):
+            inst.part_channel(room.id)
+        inst.user.pending_ping_token = '1000'
+        inst.user.last_ping_sent = 1000
+        accepted, peer = socket.socketpair()
+        self.addCleanup(accepted.close)
+        self.addCleanup(peer.close)
+        inst.socket = accepted
+        with mock.patch('time.time', return_value=1120):
+            poller.run()
+        self.assertFalse(inst.connection)
+        self.assertFalse(inst.parent.running)
+        peer.settimeout(1)
+        self.assertIn(b'PONG timeout', peer.recv(1024))
+        self.assertEqual(peer.recv(1), b'')

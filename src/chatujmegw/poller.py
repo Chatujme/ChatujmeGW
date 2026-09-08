@@ -3,6 +3,7 @@
 import json
 import random
 import re
+import socket
 import threading
 import time
 import traceback as tb
@@ -63,6 +64,16 @@ class MessagePoller(threading.Thread):
 
     def run(self):
         while self.running and self.session.connection:
+            if not self.session.ping_keepalive(time.time()):
+                log(f"[TIMEOUT] {self.session.user.nick}: no PONG received within {self.session.user.pong_timeout}s, disconnecting")
+                self.session.send_raw(f"ERROR :Closing link: PONG timeout ({self.session.user.pong_timeout}s)\r\n")
+                self.session.parent.running = False
+                self.session.connection = False
+                try:
+                    self.session.socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                return
             if len(self.session.channels) == 0:
                 time.sleep(5)
                 continue
@@ -164,6 +175,8 @@ class MessagePoller(threading.Thread):
 
                 # Idler - use sayAgo from API (server-side idle time)
                 say_ago = data.get('sayAgo', {})
+                if not isinstance(say_ago, dict):
+                    say_ago = {}
                 try:
                     say_ago_seconds = int(say_ago.get('min', 0)) * 60 + int(say_ago.get('sec', 0))
                 except (ValueError, TypeError):
@@ -197,14 +210,6 @@ class MessagePoller(threading.Thread):
                 if channel.first_load:
                     self.session.send_names(channel.id)
                     channel.first_load = False
-
-            # Server-side PING to keep connection alive + PONG timeout check
-            if not self.session.ping_keepalive(time.time()):
-                log(f"[TIMEOUT] {self.session.user.nick}: no PONG received within {self.session.user.pong_timeout}s, disconnecting")
-                self.session.send_raw(f"ERROR :Closing link: PONG timeout ({self.session.user.pong_timeout}s)\r\n")
-                self.session.parent.running = False
-                self.session.connection = False
-                return
 
             time.sleep(self.session.user.poll_interval)
 
