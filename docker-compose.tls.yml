@@ -1,0 +1,7 @@
+services:
+  chatujmegw:
+    command: ["--port", "6667", "--ssl-port", "6697", "--ssl-cert", "/app/certs/server.pem", "--ssl-key", "/app/certs/server.pem", "--listen", "0.0.0.0"]
+    volumes:
+      - ./certs:/app/certs:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket,ssl; c=ssl.create_default_context(); c.load_verify_locations(cafile='/app/certs/server.pem'); s=c.wrap_socket(socket.create_connection(('127.0.0.1',6697),5),server_hostname='${CHATUJMEGW_TLS_HOSTNAME:?Set the certificate hostname}'); assert b' NOTICE ' in s.recv(512); s.close(); s=socket.create_connection(('127.0.0.1',6667),5); assert b' NOTICE ' in s.recv(512); s.close()"]

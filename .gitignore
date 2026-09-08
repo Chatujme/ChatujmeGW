@@ -51,6 +51,7 @@ release/
 *.spec
 
 # SSL/TLS certificates and keys
+certs/
 *.pem
 *.key
 *.crt

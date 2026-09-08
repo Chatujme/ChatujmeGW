@@ -130,6 +130,33 @@ docker build -t chatujmegw .
 docker run -d -p 6667:6667 -p 6697:6697 --restart always --name chatujmegw chatujmegw
 ```
 
+Samotné mapování portu 6697 TLS nezapíná. Pro TLS uložte platný certifikát,
+řetězec a privátní klíč do `certs/server.pem` (PEM), nastavte adresáři práva
+`750` a souboru `640`, vlastník `root` a skupina podle `id -g` uživatele
+kontejneru. V `.env` nastavte `CHATUJMEGW_TLS_HOSTNAME` na jméno certifikátu:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+```
+
+TLS varianta kontroluje handshake, jméno certifikátu a IRC odpověď na obou
+portech. Certifikát musí být obnovován a po změně znovu načten restartem brány.
+
+Pro certifikáty spravované na jiném serveru lze použít `scripts/sync_tls.py`.
+Použijte samostatný SSH klíč, jehož veřejná část má na zdroji v `authorized_keys`
+omezení `restrict,command="cat /cesta/fullchain.pem /cesta/privkey.pem"`.
+Klíč tím dovolí pouze čtení tohoto certifikátu. Předem ověřte SSH host key.
+Skript ověřuje důvěryhodnost řetězce, jméno, platnost a shodu klíče, při změně
+atomicky vymění soubor a restartuje kontejner. Beze změny jej nerestartuje.
+
+Jednotky `packaging/chatujmegw-tls.{service,timer}` počítají s instalací do
+`/opt/ChatujmeGW`. Do `/etc/default/chatujmegw-tls` nastavte
+`CHATUJMEGW_TLS_SOURCE` (SSH cíl), `CHATUJMEGW_TLS_IDENTITY` (cesta ke klíči)
+a `CHATUJMEGW_TLS_HOSTNAME`. Jednotky nainstalujte do `/etc/systemd/system`,
+spusťte `systemctl daemon-reload` a `systemctl enable --now chatujmegw-tls.timer`.
+Obnova na zdrojovém serveru musí mít vlastní plánovač. Klíče, certifikáty
+a nastavení konkrétního serveru nepatří do repozitáře.
+
 ### Build EXE (Windows)
 
 ```bash

@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the IRC gateway TLS certificate
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+WorkingDirectory=/opt/ChatujmeGW
+EnvironmentFile=/etc/default/chatujmegw-tls
+ExecStart=/usr/bin/python3 /opt/ChatujmeGW/scripts/sync_tls.py
+UMask=0027
