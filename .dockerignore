@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!chatujmegw.py
+!src/
+!src/**
+**/__pycache__/
+**/*.pyc
