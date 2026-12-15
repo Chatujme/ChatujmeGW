@@ -169,9 +169,8 @@ pip install pyinstaller
 pyinstaller --onefile --console --icon=chatujme.ico --paths src --name chatujmegw packaging/pyi_entry.py
 ```
 
-Release exe se builduje automaticky v GitHub Actions při pushnutí tagu `v*`.
-
-Předkompilovaný `dist/chatujmegw.exe` je součástí repozitáře.
+Pro Windows si můžete [stáhnout chatujmegw.exe z posledního vydání](https://github.com/Chatujme/ChatujmeGW/releases/latest/download/chatujmegw.exe).
+GitHub Actions sestaví EXE při odeslání tagu `v*`. V repozitáři je také samostatně sestavená kopie `dist/chatujmegw.exe`.
 
 ---
 
