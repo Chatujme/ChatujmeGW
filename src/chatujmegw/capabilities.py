@@ -1,6 +1,6 @@
 """IRCv3 capability negotiation and IRC server feature advertisement."""
 
-from . import config
+from . import config, sasl
 
 SUPPORTED_CAPS = (
     "away-notify", "multi-prefix", "echo-message", "server-time",
@@ -23,6 +23,7 @@ def cap(sess, parts, line):
     prefix = f":{sess.server_name} CAP {nick}"
     enabled = getattr(sess, "enabled_caps", set())
     version = getattr(sess, "cap_version", 0)
+    available = SUPPORTED_CAPS + ("sasl",) if sasl.available(sess) else SUPPORTED_CAPS
 
     if command in ("LS", "REQ") and not sess.user.login:
         sess.cap_negotiating = True
@@ -30,14 +31,19 @@ def cap(sess, parts, line):
     if command == "LS" and len(args) <= 1:
         requested = args[0].lstrip(":") if args else "0"
         if requested.isascii() and requested.isdecimal():
-            sess.cap_version = max(version, int(requested))
+            ls_version = int(requested)
+            sess.cap_version = max(version, ls_version)
             if sess.cap_version >= 302:
                 sess.enabled_caps = enabled | {"cap-notify"}
-            sess.send_raw(f"{prefix} LS :{' '.join(SUPPORTED_CAPS)}\r\n")
+            advertised = " ".join(
+                "sasl=PLAIN" if name == "sasl" and ls_version >= 302 else name
+                for name in available
+            )
+            sess.send_raw(f"{prefix} LS :{advertised}\r\n")
             return
 
     elif command == "LIST" and not args:
-        caps = " ".join(name for name in SUPPORTED_CAPS if name in enabled)
+        caps = " ".join(name for name in available if name in enabled)
         sess.send_raw(f"{prefix} LIST :{caps}\r\n")
         return
 
@@ -52,7 +58,7 @@ def cap(sess, parts, line):
             for item in requested:
                 disable = item.startswith("-")
                 name = item[1:] if disable else item
-                if name not in SUPPORTED_CAPS or (disable and name == "cap-notify" and version >= 302):
+                if name not in available or (disable and name == "cap-notify" and version >= 302):
                     sess.send_raw(f"{prefix} NAK :{names}\r\n")
                     return
                 if disable:
@@ -61,10 +67,13 @@ def cap(sess, parts, line):
                     updated.add(name)
             sess.send_raw(f"{prefix} ACK :{names}\r\n")
             sess.enabled_caps = updated
+            if "sasl" in enabled and "sasl" not in updated:
+                sasl.abort_pending(sess)
             return
 
     elif command == "END" and not args:
         if not sess.user.login:
+            sasl.abort_pending(sess)
             sess.cap_negotiating = False
             sess.try_login()
         return
