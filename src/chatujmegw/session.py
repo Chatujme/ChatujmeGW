@@ -8,7 +8,7 @@ import time
 import traceback as tb
 import urllib.request
 
-from . import capabilities, commands, config, numerics, state
+from . import capabilities, commands, config, history, monitor, numerics, state
 from .api import ChatujmeAPI
 from .models import Channel, ChannelMember, User
 from .numerics import MOTD_LINES
@@ -28,6 +28,10 @@ class ClientSession:
         self.cap_negotiating = False
         self.enabled_caps = set()
         self.cap_version = 0
+        self.sasl_account = None
+        self.sasl_buffer = None
+        self.monitor_lock = threading.Lock()
+        self.monitored = {}
         self.send_lock = threading.Lock()
         self.auth_attempted = False  # guards against double login (NICK/USER/PASS + CAP END)
 
@@ -119,7 +123,13 @@ class ClientSession:
         if not (self.user.password and self.user.nick and self.user.username):
             return
         self.auth_attempted = True
-        self.user.login = self.authenticate()
+        if self.sasl_account:
+            self.user.nick = self.user.username = self.sasl_account
+            self.sasl_account = None
+            self.user.login = True
+            self.send_welcome()
+        else:
+            self.user.login = self.authenticate()
 
     def reset_auth(self):
         """A credential (re)arrived - allow one more login attempt."""
@@ -171,7 +181,8 @@ class ClientSession:
                 log(f"User logged in: {self.user.username}")
                 return True
             # 401 = bad credentials, 403 = 2FA required, anything else - relay server message
-            self.send_numeric(numerics.ERR_NOLOGIN, f"{self.user.username} :{message}")
+            if not silent:
+                self.send_numeric(numerics.ERR_NOLOGIN, f"{self.user.username} :{self.field(message)}")
             return False
         except Exception as e:
             log(f"[LOGIN] Error: {e}")
@@ -237,6 +248,8 @@ class ClientSession:
         channel = joining or self.find_channel(channel_id)
         if channel:
             channel.members = members
+            if joining is None:
+                monitor.refresh(self)
 
         return data
 
@@ -280,6 +293,7 @@ class ClientSession:
             self.channels.remove(channel)
         if notify_client:
             self.send_raw(f":{self.user.nick} PART #{channel_id}\r\n")
+            monitor.refresh(self)
         # Always try to notify server about leaving
         try:
             self.api.part(channel_id)
@@ -360,8 +374,44 @@ class ClientSession:
             self.send_numeric(numerics.RPL_TOPIC, f"#{channel.id} :[{self.field(data['nazev'])}] {self.field(data['topic'] or '')}")
             self.channels.append(channel)
             self.send_names(channel.id, refresh=False)
+            monitor.refresh(self)
+            if 'away-notify' in self.enabled_caps:
+                for member in channel.members:
+                    self.notify_joined_away(member.nick, channel.id)
 
     # --- helpers ---
+
+    def away_for(self, nick):
+        with state.active_connections_lock:
+            handler = state.active_connections.get(nick.lower())
+        peer = handler.instance if handler else None
+        if peer and peer.connection and peer.user.login and any(
+                peer.in_channel(channel.id) for channel in self.channels[:]):
+            return peer.user.away_message
+        return None
+
+    def notify_joined_away(self, nick, channel_id):
+        if 'away-notify' not in self.enabled_caps or nick.lower() == self.user.nick.lower():
+            return
+        message = self.away_for(nick)
+        if message:
+            self.send_raw(f":{self.make_hostmask(nick, channel_id)} AWAY :{self.field(message)}\r\n")
+
+    def echo_tags(self):
+        if "server-time" in self.enabled_caps:
+            return f"@time={history.timestamp(time.time())} "
+        return ""
+
+    def message_tags(self, channel_id, message):
+        tags = []
+        if "server-time" in self.enabled_caps and message.get("cas") is not None:
+            try:
+                tags.append("time=" + history.timestamp(message["cas"]))
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if "message-tags" in self.enabled_caps:
+            tags.append("msgid=" + history.msgid(channel_id, message["id"]))
+        return "@" + ";".join(tags) + " " if tags else ""
 
     def make_hostmask(self, nick, channel_id):
         """Create nick!user@host format with sex info"""
@@ -421,16 +471,32 @@ class ClientSession:
             if not line:
                 continue
 
+            # The web API has no path for client-only tags (CLIENTTAGDENY=*).
+            if line.startswith('@'):
+                tags, _, line = line.partition(' ')
+                if len(tags[1:].encode('utf-8')) > config.MAX_TAG_LENGTH:
+                    self.send_numeric("417", ":Input line was too long")
+                    continue
+                line = line.lstrip(' ')
+                if not line:
+                    continue
+
             # Security: Limit line length
             if len(line) > config.MAX_LINE_LENGTH:
                 log(f"[SECURITY] Line too long from {self.address} ({len(line)} chars), truncating")
                 line = line[:config.MAX_LINE_LENGTH]
 
-            parts = line.split(" ")
+            head, marker, trailing = line.partition(' :')
+            parts = [part for part in head.split(' ') if part]
+            if marker:
+                parts.append(':' + trailing)
             command = parts[0].upper()
+            if command == 'TAGMSG' and 'message-tags' in self.enabled_caps:
+                # With no remaining client tags there is no message to forward.
+                continue
 
             if config.DEBUG:
-                log(f"<< {sanitize_log(line)}")
+                log("<< AUTHENTICATE ***" if command == "AUTHENTICATE" else f"<< {sanitize_log(line)}")
 
             # Rate limit commands that hit the Chatujme API (messages are limited in send_text)
             if command in commands.RATE_LIMITED and not self.command_allowed():
@@ -446,6 +512,7 @@ class ClientSession:
                 except Exception:
                     if config.DEBUG:
                         tb.print_exc()
-                    self.send_raw(f":{self.server_name} NOTICE {self.user.nick} :Error processing {command}\r\n")
+                    if command != 'NOTICE':
+                        self.send_raw(f":{self.server_name} NOTICE {self.user.nick} :Error processing {command}\r\n")
             else:
                 self.send_numeric(numerics.ERR_UNKNOWNCOMMAND, f"{command} :Unknown command")

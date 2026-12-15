@@ -74,10 +74,14 @@ def _deliver(sess, command, target, text, action):
         return
 
     channel.idler_last_sent = time.time()
+    if not notice and not target.startswith('#'):
+        away = sess.away_for(target)
+        if away:
+            sess.send_numeric(numerics.RPL_AWAY, f"{target} :{sess.field(away)}")
     if not notice and sess.user.away_message:
         presence.away(sess, ['AWAY'], 'AWAY')
-    if 'echo-message' in getattr(sess, 'enabled_caps', set()):
-        tags = sess.echo_tags() if hasattr(sess, 'echo_tags') else ''
+    if 'echo-message' in sess.enabled_caps:
+        tags = sess.echo_tags()
         emit_chat(sess, sess.make_hostmask(sess.user.nick, room_id), command, target, text,
                   action=action, tags=tags)
 

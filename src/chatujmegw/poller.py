@@ -8,8 +8,9 @@ import threading
 import time
 import traceback as tb
 
-from . import config, state
+from . import config, monitor, state
 from . import textfilters
+from .commands.presence import broadcast_away
 from .delivery import emit_chat
 from .models import ChannelMember
 from .util import log, sanitize_irc
@@ -105,6 +106,7 @@ class MessagePoller(threading.Thread):
                             )
                             # Remove from rooms list directly (part will fail since we're banned)
                             self.session.channels.remove(channel)
+                            monitor.refresh(self.session)
                         elif error_code == 401:
                             # Session expired - re-login and retry next poll
                             self.session.reauthenticate()
@@ -141,14 +143,15 @@ class MessagePoller(threading.Thread):
                         komu = sanitize_irc(str(message.get('komu', '')))
 
                         kind = message['typ']
+                        tags = self.session.message_tags(channel.id, message)
                         if kind == 2:
-                            self.handle_system_message(msg, channel)
+                            self.handle_system_message(msg, channel, tags)
                         elif kind in (0, 1, 3, 10):
                             target = f"#{channel.id}" if kind in (0, 10) else komu
                             if kind == 3 and self.session.user.settings_show_pm_from:
                                 msg = f"[From room {message.get('rname', '')} #{message.get('rid', '')}] {msg}"
                             emit_chat(self.session, self.session.make_hostmask(nick, channel.id),
-                                      "PRIVMSG", target, msg, action=kind == 10)
+                                      "PRIVMSG", target, msg, action=kind == 10, tags=tags)
 
                 except Exception as e:
                     if config.DEBUG:
@@ -181,12 +184,7 @@ class MessagePoller(threading.Thread):
             if self.session.user.away_message:
                 my_time = time.time()
                 if (my_time - self.session.user.away_last_sent) >= self.session.user.away_interval:
-                    for channel in self.session.channels:
-                        self.session.send_text(self.session.user.away_message, channel.id, channel.id)
-                    self.session.user.away_last_sent = my_time
-                    self.session.send_raw(
-                        f":{self.session.server_name} NOTICE {self.session.user.nick} :Away message repeated to all rooms\r\n"
-                    )
+                    broadcast_away(self.session, repeat=True)
 
             time.sleep(self.session.user.poll_interval)
 
@@ -221,6 +219,7 @@ class MessagePoller(threading.Thread):
             member.sex = "girls" if ending == "la" else "boys"
             channel.members.append(member)
             send(nick, f"JOIN #{channel.id}")
+            sess.notify_joined_away(nick, channel.id)
         elif left or kicked:
             target = (left or kicked).group(1)
             if kicked:
@@ -243,3 +242,5 @@ class MessagePoller(threading.Thread):
             sess.send_names(channel.id)
         else:
             emit_chat(sess, sess.server_name, "NOTICE", f"#{channel.id}", text, tags=tags)
+            return
+        monitor.refresh(sess)

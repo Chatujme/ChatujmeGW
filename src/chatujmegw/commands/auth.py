@@ -34,7 +34,7 @@ def user(sess, parts, line):
 def password(sess, parts, line):
     if len(parts) < 2:
         return
-    if sess.user.login:
+    if sess.user.login or sess.sasl_account:
         return
     # Take the whole rest of the line (passwords may contain spaces),
     # strip the optional RFC trailing-parameter colon

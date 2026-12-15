@@ -154,7 +154,8 @@ def topic(sess, parts, line):
     data = json.loads(sess.api.set_topic(room_id, new_topic))
     code = str(data.get('code'))
     if code == '200':
-        sess.send_raw(f":{sess.make_hostmask(sess.user.username, room_id)} TOPIC #{room_id} :{new_topic}\r\n")
+        topic_text = sess.field(data.get('topic', new_topic))
+        sess.send_raw(f":{sess.make_hostmask(sess.user.username, room_id)} TOPIC #{room_id} :{topic_text}\r\n")
     else:
         error = "482" if code == '403' else "400"
         sess.send_numeric(error, f"#{room_id} :{sess.field(data.get('message', 'Topic change failed'))}")

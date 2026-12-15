@@ -23,7 +23,8 @@ MAX_ROOM_ID = 999999
 
 # Security: Buffer and message limits (RFC 1459)
 MAX_LINE_LENGTH = 512  # RFC 1459 max line length
-MAX_BUFFER_SIZE = 4096  # Max buffer before disconnect
+MAX_TAG_LENGTH = 4094
+MAX_BUFFER_SIZE = 4096  # Max untagged buffer before disconnect
 MAX_MESSAGE_LENGTH = 500  # Max message content length
 
 # Security: Rate limiting (operators can tune via CHATUJMEGW_* env vars)

@@ -74,7 +74,11 @@ class ClientConnection(threading.Thread):
                 self.recv_buffer += chunk
 
                 # Security: Check buffer size limit
-                if len(self.recv_buffer) > config.MAX_BUFFER_SIZE:
+                # A tagged frame can span multiple reads and share the last one with the next frame.
+                buffer_limit = config.MAX_BUFFER_SIZE
+                if self.recv_buffer.startswith(b'@'):
+                    buffer_limit = config.MAX_TAG_LENGTH + 2 + config.MAX_LINE_LENGTH + 1024
+                if len(self.recv_buffer) > buffer_limit:
                     log(f"[SECURITY] Buffer overflow attempt from {self.address[0]}, disconnecting")
                     instance.send_raw(f":{instance.server_name} ERROR :Buffer overflow - disconnecting\r\n")
                     break

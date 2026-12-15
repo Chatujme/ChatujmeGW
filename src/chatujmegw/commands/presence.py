@@ -2,7 +2,8 @@
 
 import time
 
-from .. import numerics, textfilters
+from .. import numerics, state, textfilters
+from ..delivery import accepted
 
 SMILES_MODES = {
     "HIDE": textfilters.SMILES_HIDE,
@@ -28,33 +29,59 @@ def smiles(sess, parts, line):
     sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :  SMILES HIDE - hide smileys\r\n")
 
 
-def away(sess, parts, line):
-    # AWAY [message] - set/unset away status with auto-message to rooms
-    if len(parts) > 1:
-        # Set away with message
-        msg_start = line.find(':', 1)
-        if msg_start != -1:
-            away_msg = line[msg_start + 1:]
-        else:
-            away_msg = ' '.join(parts[1:])
-        sess.user.away_message = away_msg
-        sess.user.away_last_sent = time.time()
-        sess.send_numeric(numerics.RPL_NOWAWAY, ":You have been marked as being away")
-        # Notify all rooms (away-notify capability)
-        for _channel in sess.channels:
-            sess.send_raw(f":{sess.user.nick}!{sess.user.nick}@{sess.server_name} AWAY :{away_msg}\r\n")
-        # Send away message to all rooms immediately
-        for channel in sess.channels:
-            sess.send_text(away_msg, channel.id, channel.id)
-        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :Away message sent to all rooms (will repeat every 30 min)\r\n")
+def _notify_peers(sess, message):
+    with state.active_connections_lock:
+        handlers = list(state.active_connections.values())
+    suffix = f" :{message}" if message else ""
+    for handler in handlers:
+        peer = handler.instance
+        if not peer or peer is sess or not peer.connection or 'away-notify' not in peer.enabled_caps:
+            continue
+        for channel in sess.channels[:]:
+            shared = peer.find_channel(channel.id)
+            if shared and any(m.nick.lower() == sess.user.nick.lower() for m in shared.members):
+                prefix = peer.make_hostmask(sess.user.nick, channel.id)
+                peer.send_raw(f":{prefix} AWAY{suffix}\r\n")
+                break
+
+
+def broadcast_away(sess, repeat=False):
+    message = sess.user.away_message
+    if not message:
+        return
+    sess.user.away_last_sent = time.time()
+    failed = []
+    for channel in sess.channels[:]:
+        if sess.user.away_message != message:
+            return
+        if not accepted(sess.send_text(message, channel.id, channel.id), channel.id):
+            failed.append(f"#{channel.id}")
+    if failed:
+        detail = "Away message not confirmed in " + ", ".join(failed)
+    elif repeat:
+        detail = "Away message repeated to all rooms"
     else:
-        # Unset away
-        sess.user.away_message = None
+        detail = "Away message sent to all rooms (will repeat every 30 min)"
+    if sess.channels:
+        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :{detail}\r\n")
+
+
+def away(sess, parts, line):
+    if not sess.user.login:
+        sess.send_numeric("451", ":You have not registered")
+        return
+    away_msg = sess.field(' '.join(parts[1:]))
+    if away_msg.startswith(':'):
+        away_msg = away_msg[1:]
+    if sess.user.away_message != (away_msg or None):
+        sess.user.away_message = away_msg or None
+        _notify_peers(sess, away_msg)
+    if away_msg:
+        sess.send_numeric(numerics.RPL_NOWAWAY, ":You have been marked as being away")
+        broadcast_away(sess)
+    else:
         sess.user.away_last_sent = 0
         sess.send_numeric(numerics.RPL_UNAWAY, ":You are no longer marked as being away")
-        # Notify all rooms (away-notify capability)
-        for _channel in sess.channels:
-            sess.send_raw(f":{sess.user.nick}!{sess.user.nick}@{sess.server_name} AWAY\r\n")
 
 
 def quit_(sess, parts, line):

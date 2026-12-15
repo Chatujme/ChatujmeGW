@@ -4,11 +4,14 @@ Handlers share the signature handler(sess, parts, line) where sess is the
 owning Chatujme session, parts the space-split line and line the raw line.
 """
 
-from .. import queries
+from .. import history, monitor, queries, sasl
 from . import auth, info, messaging, presence, rooms
 
 HANDLERS = {
     "CAP": auth.cap,
+    "AUTHENTICATE": sasl.authenticate,
+    "MONITOR": monitor.command,
+    "CHATHISTORY": history.command,
     "NICK": auth.nick,
     "USER": auth.user,
     "PASS": auth.password,
@@ -42,4 +45,4 @@ HANDLERS = {
 }
 
 # Commands that hit the Chatujme API and are subject to the per-connection rate limit
-RATE_LIMITED = frozenset({"LIST", "WHO", "TOPIC"})
+RATE_LIMITED = frozenset({"LIST", "WHO", "TOPIC", "CHATHISTORY"})

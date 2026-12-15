@@ -46,8 +46,7 @@ def visible_users(sess):
 def away_message(sess, nick):
     if nick.lower() == sess.user.nick.lower():
         return sess.user.away_message
-    lookup = getattr(sess, "away_for", None)
-    return lookup(nick) if lookup else None
+    return sess.away_for(nick)
 
 
 def requested_users(sess, parts, limit=None):

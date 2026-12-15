@@ -112,3 +112,78 @@ class TestRoomFlow(unittest.TestCase):
         self.assertIn(" 221 DemoUser +", sent(self.s))
         self.assertIn(" 322 DemoUser #15 ", sent(self.s))
         self.assertNotIn("#16", sent(self.s))
+
+    def test_monitor_on_join_part_and_failed_refresh(self):
+        self.s.feed("MONITOR + Member\r\nJOIN #15\r\n")
+        self.assertIn(" 730 DemoUser :Member!Member@boys", sent(self.s))
+        self.s.socket.sent = b''
+        self.api.get_users.return_value = '{"code":"500"}'
+        self.s.feed("WHO #15\r\nNAMES #15\r\n")
+        self.assertNotIn(" 731 ", sent(self.s))
+        self.assertIn(" :Member DemoUser", sent(self.s))
+        self.s.feed("PART #15\r\n")
+        self.assertIn(" 731 DemoUser :Member", sent(self.s))
+
+    def test_away_broadcasts_to_rooms_but_only_notifies_subscribed_peers_once(self):
+        other = make_logged_inst("Member")
+        plain = make_logged_inst("Reader")
+        for peer in (other, plain):
+            state.active_connections[peer.user.nick.lower()] = peer.parent
+            for room_id in (15, 16):
+                add_channel(peer, room_id).members = [self.s._make_member({'nick': 'DemoUser', 'sex': 'boys'})]
+        other.feed("CAP REQ :away-notify\r\n")
+        for room_id in (15, 16):
+            add_channel(self.s, room_id)
+        state.active_connections['demouser'] = self.s.parent
+        self.api.post_text.side_effect = ['{"id":15}', '{"id":"16"}']
+        self.s.feed("AWAY :break until 11:35\r\n")
+        self.assertEqual(self.api.post_text.call_args_list, [
+            mock.call(15, "break until 11:35", 15), mock.call(16, "break until 11:35", 16)])
+        self.assertEqual(sent(other).count(' AWAY :break until 11:35'), 1)
+        self.assertEqual(other.away_for("DemoUser"), "break until 11:35")
+        with mock.patch.object(other.api, 'post_text', return_value='{"id":"15"}'):
+            other.feed("PRIVMSG DemoUser :hello\r\n")
+        self.assertIn(" 301 Member DemoUser :break until 11:35", sent(other))
+        self.s.feed("AWAY :\r\n")
+        self.assertIn(" 305 DemoUser ", sent(self.s))
+        self.assertEqual(self.api.post_text.call_count, 2)
+        self.assertEqual(sent(other).count(" AWAY\r\n"), 1)
+        self.assertNotIn(" AWAY ", sent(self.s))
+        self.assertEqual(sent(plain), "")
+
+    def test_away_repeater_reports_unconfirmed_rooms(self):
+        add_channel(self.s)
+        self.s.user.away_message = "break"
+        self.api.post_text.return_value = '{"code":"429"}'
+        self.poll()
+        self.api.post_text.assert_called_once_with(15, "break", 15)
+        self.assertIn("Away message not confirmed in #15", sent(self.s))
+        self.assertNotIn("repeated to all rooms", sent(self.s))
+
+    def test_live_and_history_share_tags_and_cursors_do_not_interfere(self):
+        self.s.feed("CAP REQ :message-tags server-time batch draft/chathistory\r\nJOIN #15\r\n")
+        item = dict(public(2), cas=1704067201)
+        self.api.get_messages.return_value = json.dumps({'mess': [item]})
+        self.poll()
+        self.s.feed("CHATHISTORY LATEST #15 * 10\r\n")
+        self.poll()
+        replies = [line for line in sent(self.s).splitlines() if ' PRIVMSG ' in line]
+        self.assertEqual(len(replies), 2)
+        for line in replies:
+            self.assertIn("time=2024-01-01T00:00:01.000Z;msgid=chatujme-15-2 ", line)
+        self.assertNotIn("batch=", replies[0])
+        self.assertIn("@batch=", replies[1])
+        self.assertEqual(self.api.get_messages.call_args, mock.call(15, 2))
+
+    def test_incoming_tags_have_a_separate_budget_and_never_reach_web_chat(self):
+        add_channel(self.s)
+        self.api.post_text.return_value = '{"id":15}'
+        self.s.feed("CAP REQ :message-tags echo-message\r\n")
+        self.s.feed("@+example.com/key=" + "a" * 1000 + " PRIVMSG #15 :hello\r\n")
+        self.s.feed("@+typing=active TAGMSG #15\r\n")
+        self.s.feed("@+k=" + "b" * 4094 + " PRIVMSG #15 :too long\r\n")
+        self.api.post_text.assert_called_once_with("15", "hello", "#15")
+        self.assertIn(" PRIVMSG #15 :hello\r\n", sent(self.s))
+        self.assertNotIn("example.com/key", sent(self.s))
+        self.assertIn(" 417 ", sent(self.s))
+        self.assertNotIn(" 421 ", sent(self.s))
