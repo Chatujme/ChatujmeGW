@@ -4,112 +4,127 @@ import sys
 import time
 
 from .. import config, numerics
+from ..delivery import MAX_TARGETS, accepted, emit_chat
 from ..util import log, sanitize_irc
+from . import presence
 
 
-def _handle_ctcp(sess, command, target, text):
-    """Returns True when the message was a CTCP payload and has been handled."""
-    if not (text.startswith('\x01') and text.endswith('\x01')):
-        return False
-
-    ctcp_content = text.strip('\x01')
-    ctcp_parts = ctcp_content.split(' ', 1)
-    ctcp_cmd = ctcp_parts[0].upper()
-
-    # NOTICE with CTCP = reply from client
+def _ctcp(sess, command, text):
+    """Handle a CTCP exchange locally or return the ACTION text to deliver."""
+    name, _, data = text[1:-1].partition(' ')
+    name = name.upper()
     if command == "NOTICE":
-        if ctcp_cmd == "VERSION" and len(ctcp_parts) > 1:
-            # Client sent VERSION reply - store it
-            sess.user.client_version = ctcp_parts[1]
-            log(f"Client version for {sess.user.nick}: {sess.user.client_version}")
-        return True
+        if name == "VERSION" and data:
+            sess.user.client_version = data
+            log(f"Client version for {sess.user.nick}: {data}")
+        return None
 
-    # PRIVMSG with CTCP = request to server
-    if ctcp_cmd == "VERSION":
-        # Reply with CTCP VERSION response
-        version_reply = f"ChatujmeGW {config.VERSION} - Python {sys.version.split()[0]} on {sys.platform}"
-        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :\x01VERSION {version_reply}\x01\r\n")
-    elif ctcp_cmd == "PING":
-        # Echo back PING for latency measurement
-        ping_data = text.strip('\x01')[5:].strip()  # Get data after "PING "
-        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :\x01PING {ping_data}\x01\r\n")
-    elif ctcp_cmd == "TIME":
-        # Reply with current time
-        time_str = time.strftime("%a %b %d %H:%M:%S %Y")
-        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :\x01TIME {time_str}\x01\r\n")
-    elif ctcp_cmd == "ACTION":
-        # Handle /me command - convert to Chatujme.cz /me format
-        action_text = text.strip('\x01')[7:]  # Get text after "ACTION "
-        if action_text and target.startswith('#'):
-            room_id = target.lstrip('#')
-            channel = sess.find_channel(room_id)
-            if channel:
-                channel.idler_last_sent = time.time()
-                sess.send_text(f"/me {action_text}", room_id, target)
-                # Auto-disable away
-                if sess.user.away_message:
-                    sess.user.away_message = None
-                    sess.user.away_last_sent = 0
-                    sess.send_numeric(numerics.RPL_UNAWAY, ":You are no longer marked as being away")
-    # Other CTCP commands are ignored
-    return True
+    if name == "ACTION":
+        return data
+    if name == "VERSION":
+        data = f"ChatujmeGW {config.VERSION} - Python {sys.version.split()[0]} on {sys.platform}"
+    elif name == "TIME":
+        data = time.strftime("%a %b %d %H:%M:%S %Y")
+    elif name != "PING":
+        return None
+    sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :\x01{name} {data}\x01\r\n")
+    return None
+
+
+def _deliver(sess, command, target, text, action):
+    notice = command == "NOTICE"
+    if target.lower() == "nickserv" and text.lower().startswith("register"):
+        if not notice:
+            sess.send_raw(f":NickServ!services@{sess.server_name} NOTICE {sess.user.nick} :Registration is only available via web.\r\n")
+            sess.send_raw(f":NickServ!services@{sess.server_name} NOTICE {sess.user.nick} :Please visit: https://chatujme.cz/registrace\r\n")
+        return
+
+    if target.startswith('#'):
+        room_id = target[1:]
+        channel = sess.find_channel(room_id)
+        if not channel:
+            if not notice:
+                sess.send_numeric("404", f"{target} :Cannot send to channel - join the room first")
+            return
+        payload = f"/me {text}" if action else text
+    else:
+        if action:
+            sess.send_numeric("400", "PRIVMSG :Private actions are not supported")
+            return
+        if not sess.channels:
+            if not notice:
+                sess.send_numeric(numerics.ERR_NOSUCHNICK, f"{target} :Cannot send PM - join a room first")
+            return
+        channel = sess.channels[0]
+        room_id = channel.id
+        payload = f"/m {target} {text}"
+
+    if notice:
+        result = sess.send_text(payload, room_id, target, quiet=True)
+    else:
+        result = sess.send_text(payload, room_id, target)
+    if not accepted(result, room_id):
+        if not notice:
+            reason = result.get('message') if isinstance(result, dict) else None
+            reason = sess.field(reason or "Delivery was not confirmed")
+            if target.startswith('#'):
+                sess.send_numeric("404", f"{target} :{reason}")
+            else:
+                sess.send_numeric("400", f"PRIVMSG :{target}: {reason}")
+        return
+
+    channel.idler_last_sent = time.time()
+    if not notice and sess.user.away_message:
+        presence.away(sess, ['AWAY'], 'AWAY')
+    if 'echo-message' in getattr(sess, 'enabled_caps', set()):
+        tags = sess.echo_tags() if hasattr(sess, 'echo_tags') else ''
+        emit_chat(sess, sess.make_hostmask(sess.user.nick, room_id), command, target, text,
+                  action=action, tags=tags)
 
 
 def privmsg(sess, parts, line):
-    if len(parts) < 3:
-        return
-    if not sess.user.login:
-        sess.send_numeric(numerics.ERR_NOLOGIN, ":You have not registered")
-        return
-
     command = parts[0].upper()
-    target = parts[1]
-    # Get message after the colon
-    msg_start = line.find(':', 1)
-    if msg_start == -1:
-        text = ' '.join(parts[2:])
-    else:
-        text = line[msg_start + 1:]
+    notice = command == "NOTICE"
+    if not sess.user.login:
+        if not notice:
+            sess.send_numeric(numerics.ERR_NOLOGIN, ":You have not registered")
+        return
 
-    # Security: Sanitize message content (prevent CRLF injection)
-    text = sanitize_irc(text)
-    target = sanitize_irc(target)
+    params = line.partition(' ')[2].lstrip(' ')
+    targets, _, text = params.partition(' ')
+    targets = sanitize_irc(targets)
+    if not targets or targets.startswith(':'):
+        if not notice:
+            sess.send_numeric("411", ":No recipient given (PRIVMSG)")
+        return
 
-    # Security: Limit message length
+    # Only the very first colon of the trailing parameter is a marker.
+    text = text.lstrip(' ')
+    text = sanitize_irc(text[1:] if text.startswith(':') else text)
+    action = False
+    if text.startswith('\x01') and text.endswith('\x01'):
+        text = _ctcp(sess, command, text)
+        if text is None:
+            return
+        action = True
+
+    if not text:
+        if not notice:
+            sess.send_numeric("412", ":No text to send")
+        return
     if len(text) > config.MAX_MESSAGE_LENGTH:
         text = text[:config.MAX_MESSAGE_LENGTH]
-        sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :Message truncated to {config.MAX_MESSAGE_LENGTH} characters\r\n")
+        if not notice:
+            sess.send_raw(f":{sess.server_name} NOTICE {sess.user.nick} :Message truncated to {config.MAX_MESSAGE_LENGTH} characters\r\n")
 
-    if _handle_ctcp(sess, command, target, text):
-        return
-
-    is_pm = not target.startswith('#')
-
-    # Handle NickServ REGISTER command
-    if target.lower() == "nickserv" and text.lower().startswith("register"):
-        sess.send_raw(f":NickServ!services@{sess.server_name} NOTICE {sess.user.nick} :Registration is only available via web.\r\n")
-        sess.send_raw(f":NickServ!services@{sess.server_name} NOTICE {sess.user.nick} :Please visit: https://chatujme.cz/registrace\r\n")
-        return
-
-    if is_pm:
-        if not sess.channels:
-            sess.send_numeric(numerics.ERR_NOSUCHNICK, f"{target} :Cannot send PM - join a room first")
-            return
-        text = f"/m {target} {text}"
-        room_id = sess.channels[0].id
-        sess.channels[0].idler_last_sent = time.time()
-    else:
-        room_id = target.lstrip('#')
-        channel = sess.find_channel(room_id)
-        if channel:
-            channel.idler_last_sent = time.time()
-
-    # Auto-disable away when user sends a message
-    if sess.user.away_message:
-        sess.user.away_message = None
-        sess.user.away_last_sent = 0
-        sess.send_numeric(numerics.RPL_UNAWAY, ":You are no longer marked as being away")
-        for _channel in sess.channels:
-            sess.send_raw(f":{sess.user.nick}!{sess.user.nick}@{sess.server_name} AWAY\r\n")
-
-    sess.send_text(text, room_id, target)
+    seen = set()
+    for target in targets.split(','):
+        key = target.lower()
+        if not key or key in seen:
+            continue
+        if len(seen) == MAX_TARGETS:
+            if not notice:
+                sess.send_numeric("407", f"{target} :Too many targets")
+            break
+        seen.add(key)
+        _deliver(sess, command, target, text, action)

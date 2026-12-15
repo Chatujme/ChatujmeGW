@@ -111,7 +111,7 @@ class TestRooms(unittest.TestCase):
         inst = make_logged_inst()
         captured = {}
         with mock.patch.object(inst.api, 'post',
-                               side_effect=lambda url, postdata: captured.update(pd=postdata) or '{}'):
+                               side_effect=lambda url, postdata, **kw: captured.update(pd=postdata) or '{}'):
             inst.send_text("text s diakritikou ěšč", "15", "#15&admin=1")
         self.assertIn("roomId=15", captured['pd'])
         self.assertNotIn("&admin=1", captured['pd'])

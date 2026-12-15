@@ -64,7 +64,7 @@ class ChatujmeAPI:
         time.sleep(config.RETRY_DELAY)
         return self.get(url, retry_count + 1)
 
-    def post(self, url, postdata, retry_count=0):
+    def post(self, url, postdata, retry_count=0, *, retry=True):
         """POST URL with retry limit to prevent infinite loops"""
         self._apply_headers()
         try:
@@ -78,6 +78,8 @@ class ChatujmeAPI:
                     return e.read().decode('utf-8')
                 except Exception:
                     return f'{{"code": {e.code}, "message": "{e.reason}"}}'
+            if not retry:
+                return '{"code": 500, "message": "Delivery was not confirmed"}'
             # 5xx / other HTTP errors - retry
             if retry_count >= config.MAX_RETRIES:
                 log(f"[POST_URL] Max retries ({config.MAX_RETRIES}) reached for {url}")
@@ -86,6 +88,8 @@ class ChatujmeAPI:
             time.sleep(config.RETRY_DELAY)
             return self.post(url, postdata, retry_count + 1)
         except Exception as e:
+            if not retry:
+                return '{"code": 500, "message": "Delivery was not confirmed"}'
             if retry_count >= config.MAX_RETRIES:
                 log(f"[POST_URL] Max retries ({config.MAX_RETRIES}) reached for {url}")
                 return '{"code": 500, "message": "Connection failed after retries"}'
@@ -139,7 +143,8 @@ class ChatujmeAPI:
 
     def post_text(self, room_id, text, target):
         postdata = urllib.parse.urlencode({'roomId': room_id, 'text': text, 'target': target})
-        return self.post(f"{self.URL}/post-text", postdata)
+        # A lost response does not imply the server did not store the message.
+        return self.post(f"{self.URL}/post-text", postdata, retry=False)
 
     def set_topic(self, room_id, topic):
         postdata = urllib.parse.urlencode({'roomId': room_id, 'topic': topic})

@@ -8,7 +8,7 @@ import time
 import traceback as tb
 import urllib.request
 
-from . import commands, config, numerics, state
+from . import capabilities, commands, config, numerics, state
 from .api import ChatujmeAPI
 from .models import Channel, ChannelMember, User
 from .numerics import MOTD_LINES
@@ -26,6 +26,8 @@ class ClientSession:
         self.channels = []
         self.parent = handler
         self.cap_negotiating = False
+        self.enabled_caps = set()
+        self.cap_version = 0
         self.send_lock = threading.Lock()
         self.auth_attempted = False  # guards against double login (NICK/USER/PASS + CAP END)
 
@@ -33,8 +35,23 @@ class ClientSession:
 
     def send_numeric(self, code, msg):
         """Send IRC numeric reply"""
-        line = f":{self.server_name} {code} {self.user.nick} {msg}\r\n"
+        line = f":{self.server_name} {code} {self.user.nick or '*'} {msg}\r\n"
         self.send_raw(line)
+
+    def send_numeric_list(self, code, prefix, items, sep=' '):
+        """Split replies at item boundaries, reserving room for prefix and CRLF."""
+        header = f":{self.server_name} {code} {self.user.nick or '*'} {prefix}\r\n"
+        budget = config.MAX_LINE_LENGTH - len(header.encode('utf-8'))
+        chunk = []
+        size = 0
+        for item in items:
+            length = len(item.encode('utf-8'))
+            if chunk and size + 1 + length > budget:
+                self.send_numeric(code, prefix + sep.join(chunk))
+                chunk, size = [], 0
+            size += length + bool(chunk)
+            chunk.append(item)
+        self.send_numeric(code, prefix + sep.join(chunk))
 
     def send_raw(self, msg):
         """Send a raw IRC line, byte-capped to the RFC 1459 512-byte limit."""
@@ -44,9 +61,13 @@ class ClientSession:
         # RFC 1459: a line is at most 512 bytes including CRLF. Cap on bytes, not
         # characters (a line of 'é' is twice as long in bytes), without splitting a
         # multibyte char at the boundary.
-        if len(data) > config.MAX_LINE_LENGTH:
+        # IRCv3 tags have a separate allowance.
+        limit = config.MAX_LINE_LENGTH
+        if data.startswith(b'@'):
+            limit += data.find(b' ') + 1
+        if len(data) > limit:
             body = data[:-2] if data.endswith(b"\r\n") else data
-            body = body[:config.MAX_LINE_LENGTH - 2]
+            body = body[:limit - 2]
             # trailing bytes may be a truncated multibyte sequence - drop them
             body = body.decode('utf-8', errors='ignore').encode('utf-8')
             data = body + b"\r\n"
@@ -93,7 +114,7 @@ class ClientSession:
         would relay the 2FA notice twice and burn two account login attempts.
         A newly supplied credential resets the guard (see reset_auth).
         """
-        if self.user.login or self.auth_attempted:
+        if self.user.login or self.cap_negotiating or self.auth_attempted:
             return
         if not (self.user.password and self.user.nick and self.user.username):
             return
@@ -170,6 +191,7 @@ class ClientSession:
         self.send_numeric(numerics.RPL_CREATED, ":This server was created for Chatujme.cz")
         # 004 RPL_MYINFO
         self.send_numeric(numerics.RPL_MYINFO, f"{self.server_name} ChatujmeGW-{config.VERSION} o o")
+        capabilities.send_isupport(self)
 
         # MOTD
         self.send_numeric(numerics.RPL_MOTDSTART, f":- {self.server_name} Message of the Day -")
@@ -341,16 +363,17 @@ class ClientSession:
             return "+"
         return ""
 
-    def send_text(self, text, room_id, target):
+    def send_text(self, text, room_id, target, *, quiet=False):
         # Rate limit only for messages to rooms (not internal calls)
         if not self.command_allowed():
-            self.send_raw(f":{self.server_name} NOTICE {self.user.nick} :Rate limit exceeded. Slow down.\r\n")
+            if not quiet:
+                self.send_raw(f":{self.server_name} NOTICE {self.user.nick} :Rate limit exceeded. Slow down.\r\n")
             return {"code": 429, "message": "Rate limited"}
-        response = self.api.post_text(room_id, text, target)
         try:
+            response = self.api.post_text(room_id, text, target)
             return json.loads(response)
         except Exception:
-            return []
+            return {"code": 500, "message": "Delivery was not confirmed"}
 
     def command_allowed(self):
         """Check if command rate limit exceeded. Returns True if allowed."""

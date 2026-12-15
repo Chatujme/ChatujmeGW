@@ -8,6 +8,19 @@ from .helpers import make_inst, make_logged_inst, sent
 
 
 class TestCapabilities(unittest.TestCase):
+    def test_registration_waits_for_end_and_advertises_prefixes_once(self):
+        for start in ("CAP LS 302", "CAP REQ :multi-prefix"):
+            inst = make_inst()
+            with mock.patch.object(inst.api, 'authenticate', return_value='{"code":200}') as login:
+                inst.feed(start + "\r\nPASS :sample\r\nNICK DemoUser\r\nUSER DemoUser 0 * :Demo\r\n")
+                login.assert_not_called()
+                self.assertNotIn(" 001 ", sent(inst))
+                inst.feed("CAP END\r\nCAP END\r\n")
+                login.assert_called_once()
+            self.assertEqual(sent(inst).count(" 001 "), 1)
+            self.assertIn(" 005 DemoUser PREFIX=(ohv)@%+", sent(inst))
+            self.assertLess(sent(inst).index(" 005 "), sent(inst).index(" 375 "))
+
     def test_list_reports_only_enabled_capabilities_per_client(self):
         first, second = make_inst(), make_inst()
         first.feed("CAP REQ :away-notify echo-message\r\n")

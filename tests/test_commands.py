@@ -242,7 +242,7 @@ class TestAway(unittest.TestCase):
         inst = make_logged_inst()
         add_channel(inst, 15)
         inst.user.away_message = "pryc"
-        with mock.patch.object(inst, 'send_text'):
+        with mock.patch.object(inst, 'send_text', return_value={'id': 15}):
             inst.feed("PRIVMSG #15 :uz jsem tu\r\n")
         self.assertIsNone(inst.user.away_message)
         self.assertIn(" 305 ", sent(inst))
