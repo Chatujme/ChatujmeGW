@@ -16,7 +16,9 @@ Chatujme.cz provozuje veřejnou instanci této brány:
 | **Port** | `6667` |
 | **Port SSL/TLS** | `6697` |
 
-Přihlášení probíhá standardním IRC způsobem — IRC příkazy `NICK`, `USER` a `PASS` s přihlašovacími údaji k účtu na Chatujme.cz. Registrace nových účtů přes IRC není možná, pouze přes web ([chatujme.cz/registrace](https://chatujme.cz/registrace)).
+Pro přihlášení použijte `NICK`, `USER` a `PASS`. Jako uživatelské jméno vyplňte přezdívku účtu na Chatujme.cz. Účet si založte na [webu](https://chatujme.cz/registrace).
+
+TLS mezi klientem a bránou je volitelné. Pro přihlášení přes internet doporučujeme TLS na portu 6697. Brána se s API Chatujme.cz vždy spojuje přes HTTPS.
 
 Místnosti se adresují číslem: `/join #12345` (číslo místnosti z webu).
 
@@ -53,11 +55,14 @@ src/chatujmegw/
 ├── api.py                     HTTP transport na api.chatujme.cz/irc
 ├── textfilters.py             překlad HTML zpráv na IRC text
 ├── session.py                 jádro session: login, místnosti, dispatch
+├── capabilities.py, sasl.py   vyjednání IRCv3 a přihlášení přes SASL
+├── queries.py, monitor.py     WHO, WHOX, ISON a sledování dostupnosti
+├── delivery.py, history.py    potvrzení, dělení zpráv a dotazy na historii
 ├── commands/                  handlery IRC příkazů
 │   ├── auth.py                CAP, NICK, USER, PASS, NickServ
-│   ├── rooms.py               JOIN, PART, LIST, NAMES, WHO, MODE, TOPIC, KICK
+│   ├── rooms.py               JOIN, PART, LIST, NAMES, MODE, TOPIC, KICK
 │   ├── messaging.py           PRIVMSG/NOTICE + CTCP
-│   ├── info.py                PING/PONG, VERSION, MOTD, WHOIS, USERHOST
+│   ├── info.py                PING/PONG, VERSION, MOTD, WHOIS, USERHOST, HELP, TIME, LUSERS
 │   └── presence.py            AWAY, QUIT, IDLER
 ├── poller.py                  vlákna (message poller, janitor)
 └── server.py                  TCP/SSL listenery
@@ -179,29 +184,43 @@ Předkompilovaný `dist/chatujmegw.exe` je součástí repozitáře.
 | `NICK` | Nastavení nicku |
 | `PASS` | Heslo k účtu |
 | `USER` | Uživatelské jméno |
-| `JOIN #id` | Vstup do místnosti (číslo místnosti) |
-| `PART #id` | Odchod z místnosti |
+| `JOIN #15,#20` / `JOIN 0` | Vstup do místností podle čísla / odchod ze všech místností |
+| `PART #15,#20` | Odchod z jedné nebo více místností |
 | `PRIVMSG #id :text` | Zpráva do místnosti |
-| `PRIVMSG nick :text` | Soukromá zpráva |
-| `LIST` | Seznam místností |
-| `WHO #id` | Uživatelé v místnosti |
-| `WHOIS nick` | Informace o uživateli |
+| `PRIVMSG nick :text` | Soukromá zpráva po vstupu alespoň do jedné místnosti |
+| `NOTICE nick :text` | Zpráva bez automatické odpovědi |
+| `LIST` / `LIST #15,#20` | Všechny nebo vybrané místnosti |
+| `WHO #id` / `WHO #id %tnf,1` | Uživatelé v místnosti nebo vybrané údaje přes WHOX |
+| `WHOIS [server] nick` | Informace o uživateli a společných místnostech |
 | `NAMES #id` | Seznam uživatelů |
-| `AWAY :text` | Nastavení away zprávy |
+| `AWAY :text` | Zveřejní text ve všech připojených místnostech a opakuje ho každých 30 minut. Stav zruší `AWAY`, `AWAY :` nebo úspěšně odeslaná zpráva přes `PRIVMSG`. |
 | `QUIT` | Odpojení |
 | `PING` / `PONG` | Keepalive |
-| `CAP` | Capability negotiation |
+| `CAP LS 302` | Nabídka rozšíření IRCv3 |
 | `VERSION` | Verze serveru |
-| `USERHOST nick` | Host uživatele |
+| `USERHOST nick` | Stav a adresa až pěti uživatelů |
+| `ISON nick1 nick2` | Kdo z uvedených uživatelů je ve společných místnostech |
+| `MONITOR + nick1,nick2` | Sledování až 100 přezdívek ve společných místnostech. `-` odebere, `L` vypíše seznam, `S` stav a `C` seznam smaže. |
+| `HELP [příkaz]` / `TIME` / `LUSERS` | Nápověda, čas a počty klientů a místností této brány |
 | `MOTD` | Message of the Day |
+
+### IRCv3
+
+Po `CAP LS 302` nebo `CAP REQ` brána čeká s dokončením přihlášení na `CAP END`. Příkaz `CAP LIST` vypíše rozšíření zapnutá pro dané spojení.
+
+- `multi-prefix` zobrazí všechny role u přezdívky. `away-notify` hlásí změny stavu klientů připojených ke stejné bráně ve společných místnostech.
+- `echo-message` vrátí odeslanou zprávu po přijetí požadavku API. Příkazy `PRIVMSG` a `NOTICE` přijmou až čtyři cíle oddělené čárkou.
+- `server-time` přidá čas zprávy. `message-tags` přidá identifikátor `msgid`. API nepřenáší vlastní značky klientů, což brána oznamuje pomocí `CLIENTTAGDENY=*`.
+- `draft/chathistory` umožňuje číst veřejné zprávy a akce v připojených místnostech. Například `CHATHISTORY LATEST #15 * 10` vyžádá posledních deset. API vrací nejvýše 30 položek včetně systémových a soukromých zpráv, které brána z historie vynechá. S `batch` klient pozná začátek a konec odpovědi.
+- Na spojení s TLS lze místo `PASS` použít `SASL PLAIN`. Pro účet s dvoufázovým ověřením použijte aplikační heslo.
 
 ### Správce místnosti (OP)
 
 | Příkaz | Popis |
 |--------|-------|
 | `KICK #id nick :důvod` | Vykopnutí uživatele |
-| `MODE #id +o nick` | Předání správce |
-| `TOPIC #id :text` | Změna popisu místnosti |
+| `MODE #id +h nick` / `MODE #id +o nick` | Předání dočasného správce. Brána oznámí novou roli jako `+h` po potvrzení chatem. |
+| `TOPIC #id :text` / `TOPIC #id :` | Změna nebo smazání popisu místnosti |
 
 ### NickServ / Registrace
 
@@ -259,7 +278,7 @@ Předkompilovaný `dist/chatujmegw.exe` je součástí repozitáře.
 
 ## RFC kompatibilita
 
-Gateway implementuje subset [RFC 1459](https://tools.ietf.org/html/rfc1459).
+Brána podporuje část [IRC protokolu](https://modern.ircdocs.horse/) a vybraná [rozšíření IRCv3](https://ircv3.net/irc/).
 
 <details>
 <summary>Numerické kódy (35+)</summary>
@@ -270,15 +289,14 @@ Gateway implementuje subset [RFC 1459](https://tools.ietf.org/html/rfc1459).
 | 002 | RPL_YOURHOST | Info o serveru |
 | 003 | RPL_CREATED | Datum vytvoření |
 | 004 | RPL_MYINFO | Info o serveru |
+| 005 | RPL_ISUPPORT | Vlastnosti brány, role a limity |
 | 301 | RPL_AWAY | Uživatel je pryč |
 | 302 | RPL_USERHOST | Host uživatele |
 | 305 | RPL_UNAWAY | Již nejsi pryč |
 | 306 | RPL_NOWAWAY | Jsi označen jako pryč |
 | 311 | RPL_WHOISUSER | WHOIS info |
 | 312 | RPL_WHOISSERVER | WHOIS server |
-| 313 | RPL_WHOISOPERATOR | WHOIS operátor |
 | 315 | RPL_ENDOFWHO | Konec WHO |
-| 317 | RPL_WHOISIDLE | WHOIS idle |
 | 318 | RPL_ENDOFWHOIS | Konec WHOIS |
 | 319 | RPL_WHOISCHANNELS | WHOIS místnosti |
 | 321 | RPL_LISTSTART | Začátek LIST |
@@ -290,12 +308,12 @@ Gateway implementuje subset [RFC 1459](https://tools.ietf.org/html/rfc1459).
 | 351 | RPL_VERSION | Verze serveru |
 | 352 | RPL_WHOREPLY | WHO odpověď |
 | 353 | RPL_NAMREPLY | Seznam uživatelů |
+| 354 | RPL_WHOSPCRPL | Odpověď WHOX |
 | 366 | RPL_ENDOFNAMES | Konec NAMES |
 | 368 | RPL_ENDOFBANLIST | Konec ban listu |
 | 372 | RPL_MOTD | MOTD řádek |
 | 375 | RPL_MOTDSTART | Začátek MOTD |
 | 376 | RPL_ENDOFMOTD | Konec MOTD |
-| 378 | RPL_WHOISHOST | WHOIS host |
 | 401 | ERR_NOSUCHNICK | Nick neexistuje |
 | 403 | ERR_NOSUCHCHANNEL | Místnost neexistuje |
 | 421 | ERR_UNKNOWNCOMMAND | Neznámý příkaz |
