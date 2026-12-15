@@ -131,7 +131,8 @@ class TestGhost(unittest.TestCase):
         try:
             with mock.patch.object(new.api, 'join',
                                    return_value={'code': 200, 'id': 15, 'nazev': 'X', 'topic': 'T'}), \
-                    mock.patch.object(new.api, 'get_users', return_value='[]'):
+                    mock.patch.object(new.api, 'get_users', return_value='[]'), \
+                    mock.patch.object(new.api, 'get_messages', return_value='{"mess":[]}'):
                 new.join_channel('15')
             self.assertEqual(old.channels, [])
             self.assertFalse(old.parent.running)
@@ -160,7 +161,8 @@ class TestGhost(unittest.TestCase):
         try:
             with mock.patch.object(new.api, 'join',
                                    return_value={'code': 200, 'id': 15, 'nazev': 'R', 'topic': 'T'}), \
-                    mock.patch.object(new.api, 'get_users', return_value='[]'):
+                    mock.patch.object(new.api, 'get_users', return_value='[]'), \
+                    mock.patch.object(new.api, 'get_messages', return_value='{"mess":[]}'):
                 worker.start()
                 self.assertTrue(finished.wait(1), 'JOIN waited for the old send lock')
             self.assertTrue(new.in_channel(15))
@@ -192,7 +194,8 @@ class TestGhost(unittest.TestCase):
         try:
             with mock.patch.object(new.api, 'join',
                                    return_value={'code': 200, 'id': 15, 'nazev': 'R', 'topic': 'T'}), \
-                    mock.patch.object(new.api, 'get_users', return_value='[]'):
+                    mock.patch.object(new.api, 'get_users', return_value='[]'), \
+                    mock.patch.object(new.api, 'get_messages', return_value='{"mess":[]}'):
                 new.join_channel('15')
             self.assertEqual(lock_available, [True])
             old.parent.socket.close.assert_called_once()

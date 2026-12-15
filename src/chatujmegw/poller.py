@@ -10,6 +10,7 @@ import traceback as tb
 
 from . import config, state
 from . import textfilters
+from .delivery import emit_chat
 from .models import ChannelMember
 from .util import log, sanitize_irc
 
@@ -84,6 +85,8 @@ class MessagePoller(threading.Thread):
                 try:
                     response = self.session.api.get_messages(channel.id, channel.last_id)
                     data = json.loads(response)
+                    if channel not in self.session.channels or not isinstance(data, dict):
+                        continue
 
                     # Debug: log every API response structure
                     if config.DEBUG >= 2:
@@ -101,10 +104,7 @@ class MessagePoller(threading.Thread):
                                 f":{self.session.server_name} KICK #{channel.id} {self.session.user.nick} :{error_msg}\r\n"
                             )
                             # Remove from rooms list directly (part will fail since we're banned)
-                            known = self.session.find_channel(channel.id)
-                            if known:
-                                self.session.channels.remove(known)
-                                self.session.send_raw(f":{self.session.user.nick} PART #{channel.id}\r\n")
+                            self.session.channels.remove(channel)
                         elif error_code == 401:
                             # Session expired - re-login and retry next poll
                             self.session.reauthenticate()
@@ -112,15 +112,17 @@ class MessagePoller(threading.Thread):
                 except Exception:
                     if config.DEBUG:
                         tb.print_exc()
-                    data = {'mess': []}
+                    continue
 
                 try:
-                    for message in data.get('mess', []):
+                    for message in sorted(data.get('mess', []), key=lambda row: int(row['id'])):
+                        if channel not in self.session.channels:
+                            break
                         if config.DEBUG >= 2:
                             log(f"[API MSG] id={message['id']} typ={message['typ']} nick={message['nick']} msg={message['zprava'][:50]}...")
                         if int(channel.last_id) >= int(message['id']):
                             continue
-                        channel.last_id = message['id']
+                        channel.advance(message)
 
                         # Skip messages from ourselves, but NOT system messages (typ 2)
                         # System messages should always be processed (kicks, joins, etc.)
@@ -130,9 +132,6 @@ class MessagePoller(threading.Thread):
                             if message['nick'].lower() == self.session.user.nick.lower():
                                 continue
 
-                        if channel.first_load:
-                            continue
-
                         # Security: strip CR/LF from API-sourced fields before framing
                         # them into IRC lines, otherwise a newline in a message could
                         # inject a forged PRIVMSG/KICK/etc. into the client's stream
@@ -141,38 +140,22 @@ class MessagePoller(threading.Thread):
                         nick = sanitize_irc(message['nick'])
                         komu = sanitize_irc(str(message.get('komu', '')))
 
-                        if message["typ"] == 0:  # Public
-                            self.session.send_raw(
-                                f":{self.session.make_hostmask(nick, channel.id)} PRIVMSG #{channel.id} :{msg}\r\n"
-                            )
-                        elif message["typ"] == 1:  # PM
-                            self.session.send_raw(
-                                f":{self.session.make_hostmask(nick, channel.id)} PRIVMSG {komu} :{msg}\r\n"
-                            )
-                        elif message["typ"] == 2:  # System
-                            if config.DEBUG:
-                                log(f"[SYSTEM MSG] nick={nick} msg={msg}")
+                        kind = message['typ']
+                        if kind == 2:
                             self.handle_system_message(msg, channel)
-                        elif message["typ"] == 3:  # WALL
-                            if self.session.user.settings_show_pm_from:
-                                rname = sanitize_irc(str(message.get('rname', '')))
-                                rid = sanitize_irc(str(message.get('rid', '')))
-                                self.session.send_raw(
-                                    f":{self.session.make_hostmask(nick, channel.id)} PRIVMSG {komu} :[From room {rname} #{rid}] {msg}\r\n"
-                                )
-                            else:
-                                self.session.send_raw(
-                                    f":{self.session.make_hostmask(nick, channel.id)} PRIVMSG {komu} :{msg}\r\n"
-                                )
-                        elif message["typ"] == 10:  # ACTION (/me command)
-                            self.session.send_raw(
-                                f":{self.session.make_hostmask(nick, channel.id)} PRIVMSG #{channel.id} :\x01ACTION {msg}\x01\r\n"
-                            )
+                        elif kind in (0, 1, 3, 10):
+                            target = f"#{channel.id}" if kind in (0, 10) else komu
+                            if kind == 3 and self.session.user.settings_show_pm_from:
+                                msg = f"[From room {message.get('rname', '')} #{message.get('rid', '')}] {msg}"
+                            emit_chat(self.session, self.session.make_hostmask(nick, channel.id),
+                                      "PRIVMSG", target, msg, action=kind == 10)
 
                 except Exception as e:
                     if config.DEBUG:
                         tb.print_exc()
 
+                if channel not in self.session.channels:
+                    continue
                 # Idler - use sayAgo from API (server-side idle time)
                 say_ago = data.get('sayAgo', {})
                 if not isinstance(say_ago, dict):
@@ -205,12 +188,6 @@ class MessagePoller(threading.Thread):
                         f":{self.session.server_name} NOTICE {self.session.user.nick} :Away message repeated to all rooms\r\n"
                     )
 
-            # Load users on first load
-            for channel in self.session.channels:
-                if channel.first_load:
-                    self.session.send_names(channel.id)
-                    channel.first_load = False
-
             time.sleep(self.session.user.poll_interval)
 
     @staticmethod
@@ -219,91 +196,50 @@ class MessagePoller(threading.Thread):
         low = nick.lower()
         channel.members = [m for m in channel.members if m.nick.lower() != low]
 
-    def handle_system_message(self, msg, channel):
-        # Security: Limit message length to prevent ReDoS attacks
-        if len(msg) > config.MAX_MESSAGE_LENGTH:
-            msg = msg[:config.MAX_MESSAGE_LENGTH]
-        t = msg.replace("'", "")
-        member = ChannelMember()
+    def handle_system_message(self, msg, channel, tags=""):
+        """Convert confirmed Chatujme room events into IRC state changes."""
+        text = re.sub(r'^\d{1,2}:\d{2}:\d{2}:\s*', '', msg)
+        event = text[:config.MAX_MESSAGE_LENGTH]
+        actor = r'Uživatel(?:ka)? ([\w-]+) '
+        joined = re.fullmatch(actor + r'vstoupi(l|la) do místnosti\.?', event)
+        left = re.match(actor + r'(odešel|odešla|byla? odstraněna?) z místnosti', event)
+        kicked = re.match(actor + r'byla? vykopnuta? z místnosti\. Vykop(?:l|nul) (?:jej|ji) ([\w-]+) z důvodu: (.*)', event)
+        transfer = re.fullmatch(actor + r'předala? správce ([\w-]+)\.?', event)
+        auto = re.fullmatch(r'Byl automaticky vybrán nový dočasný správce: ([\w-]+)\.?', event)
+        sess = self.session
 
-        if "vstoupil" in t or "vstoupila" in t:
-            try:
-                ret = re.findall(r'.+\s(.+)\svstoupi(la|l)', msg)[0]
-                nick = ret[0]
-                member.nick = nick
-                member.sex = "girls" if ret[1] == "la" else "boys"
-                channel.members.append(member)
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(nick, channel.id)} JOIN #{channel.id}\r\n"
-                )
-            except Exception:
-                if config.DEBUG:
-                    tb.print_exc()
+        def send(nick, command):
+            prefix = sess.make_hostmask(nick, channel.id) if nick else sess.server_name
+            sess.send_raw(f"{tags}:{prefix} {command}\r\n")
 
-        elif "odešel" in t or "odešla" in t:
-            try:
-                nick = re.findall(r'.+\s(.+)\s(odešel|odešla)', msg)[0]
-                self._remove_member(channel, nick[0])
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(nick[0], channel.id)} PART #{channel.id} :Left\r\n"
-                )
-            except Exception:
-                if config.DEBUG:
-                    tb.print_exc()
-
-        elif "odstraněn" in t:
-            try:
-                nick = re.findall(r'.+e(lka|l)\s(.+)\sby(la|l)\s', msg)[0]
-                nick = nick[1]
-                self._remove_member(channel, nick)
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(nick, channel.id)} PART #{channel.id} :Inactive\r\n"
-                )
-            except Exception:
-                if config.DEBUG:
-                    tb.print_exc()
-
-        elif "vykopnut" in t:
-            try:
-                nick = re.findall(
-                    r'(lka|l)\s(.+)\sby(la|l)\svykopnu(ta|t)\sz\smístnosti.\sVykop(l|nul)\s(jej|ji)\s(.+)\sz\sdůvodu:\s(.*?)\.$',
-                    msg
-                )[0]
-                target = nick[1]
-                duvod = nick[7] if nick[7] else "No reason given"
-                kicker = nick[6]
-                self._remove_member(channel, target)
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(kicker, channel.id)} KICK #{channel.id} {target} :{duvod}\r\n"
-                )
-                # If the kicked user is us, leave the room
-                if target.lower() == self.session.user.username.lower() or target.lower() == self.session.user.nick.lower():
-                    log(f"Kicked from #{channel.id} by {kicker}: {duvod}")
-                    self.session.part_channel(channel.id)
-            except Exception:
-                if config.DEBUG:
-                    tb.print_exc()
-
-        elif "předal" in t or "předala" in t:
-            try:
-                nick = re.findall(r'.+e(lka|l)\s(.+)\spředa(l|la)\ssprávce\s(.+)', msg)[0]
-                target = nick[3]
-                nick = nick[1]
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(nick, channel.id)} MODE #{channel.id} -h {nick}\r\n"
-                )
-                self.session.send_raw(
-                    f":{self.session.make_hostmask(nick, channel.id)} MODE #{channel.id} +h {target}\r\n"
-                )
-                self.session.send_names(channel.id)
-            except Exception:
-                if config.DEBUG:
-                    tb.print_exc()
-
+        if joined:
+            nick, ending = joined.groups()
+            if any(m.nick.lower() == nick.lower() for m in channel.members):
+                return
+            member = ChannelMember()
+            member.nick = nick
+            member.sex = "girls" if ending == "la" else "boys"
+            channel.members.append(member)
+            send(nick, f"JOIN #{channel.id}")
+        elif left or kicked:
+            target = (left or kicked).group(1)
+            if kicked:
+                _, kicker, reason = kicked.groups()
+                reason = reason[:-1] if reason.endswith('.') else reason
+                send(kicker, f"KICK #{channel.id} {target} :{reason or 'No reason given'}")
+            else:
+                reason = 'Inactive' if left.group(2).startswith('byl') else 'Left'
+                send(target, f"PART #{channel.id} :{reason}")
+            self._remove_member(channel, target)
+            if target.lower() == sess.user.nick.lower() and channel in sess.channels:
+                sess.channels.remove(channel)
+        elif transfer or auto:
+            sender, target = transfer.groups() if transfer else (None, auto.group(1))
+            for member in channel.members:
+                if member.is_halfop and member.nick.lower() != target.lower():
+                    send(sender, f"MODE #{channel.id} -h {member.nick}")
+                member.is_halfop = member.nick.lower() == target.lower()
+            send(sender, f"MODE #{channel.id} +h {target}")
+            sess.send_names(channel.id)
         else:
-            # Generic system message as NOTICE
-            # Remove timestamp prefix like "19:10:13: " from the beginning
-            clean_msg = re.sub(r'^\d{1,2}:\d{2}:\d{2}:\s*', '', msg)
-            self.session.send_raw(
-                f":{self.session.server_name} NOTICE #{channel.id} :{clean_msg}\r\n"
-            )
+            emit_chat(sess, sess.server_name, "NOTICE", f"#{channel.id}", text, tags=tags)

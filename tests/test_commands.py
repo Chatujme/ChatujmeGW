@@ -176,10 +176,11 @@ class TestCap(unittest.TestCase):
 class TestModeKick(unittest.TestCase):
     def test_mode_plus_o_transfers_admin(self):
         inst = make_logged_inst()
-        with mock.patch.object(inst, 'send_text') as st:
+        add_channel(inst, 15)
+        with mock.patch.object(inst, 'send_text', return_value={'id': '15'}) as st:
             inst.feed("MODE #15 +o pepa\r\n")
-            st.assert_called_once_with("/predej pepa", "15", "15")
-        self.assertIn("MODE #15 +o pepa", sent(inst))
+            st.assert_called_once_with("/ds pepa", "15", "15")
+        self.assertNotIn(" MODE ", sent(inst))
 
     def test_mode_ban_list_empty(self):
         inst = make_logged_inst()
@@ -188,10 +189,11 @@ class TestModeKick(unittest.TestCase):
 
     def test_kick_sends_command(self):
         inst = make_logged_inst()
-        with mock.patch.object(inst, 'send_text') as st:
+        add_channel(inst, 15)
+        with mock.patch.object(inst, 'send_text', return_value={'id': 15}) as st:
             inst.feed("KICK #15 pepa :spam\r\n")
             st.assert_called_once_with("/kick pepa spam", "15", "15")
-        self.assertIn("KICK #15 pepa :spam", sent(inst))
+        self.assertNotIn(" KICK ", sent(inst))
 
     def test_kick_needs_params(self):
         inst = make_logged_inst()

@@ -82,7 +82,6 @@ class TestOutboundSanitize(unittest.TestCase):
     def test_crlf_in_api_message_cannot_inject(self):
         # Regression: a newline in an API message field could forge an IRC line
         poller, inst, room = make_poller()
-        room.first_load = False
         self._run_one_pass(inst, poller, {
             "mess": [{"id": 5, "typ": 0, "nick": "pepa",
                       "zprava": "hi\r\nKICK #15 victim :hax", "komu": ""}],
@@ -95,7 +94,6 @@ class TestOutboundSanitize(unittest.TestCase):
 
     def test_null_idle_time_does_not_stop_message_delivery(self):
         poller, inst, room = make_poller()
-        room.first_load = False
         self._run_one_pass(inst, poller, {
             "mess": [{"id": 5, "typ": 0, "nick": "member",
                       "zprava": "hello", "komu": ""}],
@@ -105,7 +103,6 @@ class TestOutboundSanitize(unittest.TestCase):
 
     def test_crlf_in_api_nick_cannot_inject(self):
         poller, inst, room = make_poller()
-        room.first_load = False
         self._run_one_pass(inst, poller, {
             "mess": [{"id": 6, "typ": 0, "nick": "evil\r\nNOTICE x :y", "zprava": "hi", "komu": ""}],
             "sayAgo": {}})

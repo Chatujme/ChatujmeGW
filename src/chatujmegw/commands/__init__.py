@@ -4,6 +4,7 @@ Handlers share the signature handler(sess, parts, line) where sess is the
 owning Chatujme session, parts the space-split line and line the raw line.
 """
 
+from .. import queries
 from . import auth, info, messaging, presence, rooms
 
 HANDLERS = {
@@ -18,7 +19,11 @@ HANDLERS = {
     "PART": rooms.part,
     "LIST": rooms.list_rooms,
     "NAMES": rooms.names,
-    "WHO": rooms.who,
+    "WHO": queries.who,
+    "ISON": queries.ison,
+    "TIME": info.time_query,
+    "HELP": info.help_query,
+    "LUSERS": info.lusers,
     "MODE": rooms.mode,
     "TOPIC": rooms.topic,
     "KICK": rooms.kick,
@@ -37,4 +42,4 @@ HANDLERS = {
 }
 
 # Commands that hit the Chatujme API and are subject to the per-connection rate limit
-RATE_LIMITED = frozenset({"LIST", "WHO", "WHOIS", "NAMES", "TOPIC", "PART"})
+RATE_LIMITED = frozenset({"LIST", "WHO", "TOPIC"})

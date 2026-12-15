@@ -219,7 +219,7 @@ class ClientSession:
     def in_channel(self, channel_id):
         return self.find_channel(channel_id) is not None
 
-    def fetch_channel_members(self, channel_id):
+    def fetch_channel_members(self, channel_id, *, joining=None):
         """Fetch member list from the API; refresh the joined channel's members.
 
         On API failure get-users returns an error object ({code: 500}), not a
@@ -228,22 +228,26 @@ class ClientSession:
         """
         try:
             data = json.loads(self.api.get_users(channel_id))
-        except Exception:
-            data = []
-        if not isinstance(data, list):
+            if not isinstance(data, list):
+                return []
+            members = [self._make_member(entry) for entry in data]
+        except (ValueError, KeyError, TypeError, OSError):
             return []
 
-        channel = self.find_channel(channel_id)
+        channel = joining or self.find_channel(channel_id)
         if channel:
-            channel.members = [self._make_member(entry) for entry in data]
+            channel.members = members
 
         return data
 
     @staticmethod
     def _make_member(entry):
         member = ChannelMember()
-        member.nick = entry["nick"]
-        member.sex = entry["sex"]
+        member.nick = sanitize_irc(entry["nick"])
+        member.sex = sanitize_irc(entry["sex"])
+        member.is_owner = bool(entry.get("isOwner"))
+        member.is_op = bool(entry.get("isOP"))
+        member.is_halfop = bool(entry.get("isHalfOP"))
         return member
 
     @staticmethod
@@ -256,11 +260,18 @@ class ClientSession:
         """
         return sanitize_irc(str(value))
 
-    def send_names(self, channel_id):
+    def send_names(self, channel_id, refresh=True):
         """Send RPL_NAMREPLY / RPL_ENDOFNAMES with fresh member data."""
-        members = self.fetch_channel_members(channel_id)
-        names = " ".join([f"{self.membership_prefix(m)}{self.field(m['nick'])}" for m in members])
-        self.send_numeric(numerics.RPL_NAMREPLY, f"= #{channel_id} :{names}")
+        channel = self.find_channel(channel_id)
+        if not channel:
+            return
+        if refresh:
+            self.fetch_channel_members(channel_id)
+        members = channel.members[:]
+        names = [self.membership_prefix(m.roles()) + m.nick for m in members]
+        if not any(m.nick.lower() == self.user.nick.lower() for m in members):
+            names.append(self.user.nick)
+        self.send_numeric_list(numerics.RPL_NAMREPLY, f"= #{channel_id} :", names)
         self.send_numeric(numerics.RPL_ENDOFNAMES, f"#{channel_id} :End of /NAMES list")
 
     def part_channel(self, channel_id, notify_client=True):
@@ -277,7 +288,8 @@ class ClientSession:
                 log(f"[PART] Error notifying server: {e}")
 
     def join_channel(self, channel_id):
-        already_joined = self.in_channel(channel_id)
+        if self.in_channel(channel_id):
+            return
         data = self.api.join(channel_id)
 
         if config.DEBUG:
@@ -299,6 +311,25 @@ class ClientSession:
             err_msg = data.get('message', f'Unknown error (code {code})')
             self.send_raw(f":{self.server_name} NOTICE {self.user.nick} :Error joining #{channel_id}: {err_msg}\r\n")
         else:
+            # Snapshot before acknowledging JOIN. Later polls only skip IDs already seen.
+            channel = Channel()
+            channel.id = int(data['id'])
+            channel.idler_last_sent = time.time()
+            try:
+                snapshot = json.loads(self.api.get_messages(channel.id, 0))
+                if not isinstance(snapshot, dict) or not isinstance(snapshot.get('mess'), list) or 'code' in snapshot:
+                    raise ValueError('Missing initial message list')
+                for message in sorted(snapshot['mess'], key=lambda row: int(row['id'])):
+                    channel.advance(message)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.send_numeric("400", f"JOIN #{channel_id} :Could not load messages, retry JOIN")
+                with state.active_connections_lock:
+                    prior = state.active_connections.get(self.user.nick.lower())
+                    shared = prior and prior.instance and prior.instance.in_channel(channel.id)
+                if not shared:
+                    self.part_channel(channel.id, notify_client=False)
+                return
+
             # Ghost: activate connection and kill duplicates on first real JOIN
             nick_lower = self.user.nick.lower()
             with state.active_connections_lock:
@@ -324,20 +355,11 @@ class ClientSession:
                 except OSError:
                     pass
 
-            members = self.fetch_channel_members(channel_id)
-            names = " ".join([f"{self.membership_prefix(m)}{self.field(m['nick'])}" for m in members])
-
-            if not already_joined:
-                channel = Channel()
-                channel.id = int(data['id'])
-                channel.idler_last_sent = time.time()
-                self.channels.append(channel)
-
-            # Send JOIN confirmation
-            self.send_raw(f":{self.user.nick}!{self.user.nick}@{self.server_name} JOIN #{data['id']}\r\n")
-            self.send_numeric(numerics.RPL_TOPIC, f"#{data['id']} :[{self.field(data['nazev'])}] {self.field(data['topic'])}")
-            self.send_numeric(numerics.RPL_NAMREPLY, f"= #{data['id']} :{names}")
-            self.send_numeric(numerics.RPL_ENDOFNAMES, f"#{data['id']} :End of /NAMES list")
+            self.fetch_channel_members(channel.id, joining=channel)
+            self.send_raw(f":{self.user.nick}!{self.user.nick}@{self.server_name} JOIN #{channel.id}\r\n")
+            self.send_numeric(numerics.RPL_TOPIC, f"#{channel.id} :[{self.field(data['nazev'])}] {self.field(data['topic'] or '')}")
+            self.channels.append(channel)
+            self.send_names(channel.id, refresh=False)
 
     # --- helpers ---
 
@@ -355,13 +377,14 @@ class ClientSession:
 
     def membership_prefix(self, member):
         """Channel membership prefix (modern IRC spec): @ op, % halfop, + voice."""
+        prefix = ''
         if member.get('isOwner') or member.get('isOP'):
-            return "@"
-        elif member.get('isHalfOP'):
-            return "%"
-        elif member.get('sex') == "girls":
-            return "+"
-        return ""
+            prefix += '@'
+        if member.get('isHalfOP'):
+            prefix += '%'
+        if member.get('sex') == "girls":
+            prefix += '+'
+        return prefix if 'multi-prefix' in self.enabled_caps else prefix[:1]
 
     def send_text(self, text, room_id, target, *, quiet=False):
         # Rate limit only for messages to rooms (not internal calls)

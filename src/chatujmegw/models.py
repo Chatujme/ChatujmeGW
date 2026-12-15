@@ -45,6 +45,13 @@ class ChannelMember:
     def __init__(self):
         self.nick = ""
         self.sex = ""
+        self.is_owner = False
+        self.is_op = False
+        self.is_halfop = False
+
+    def roles(self):
+        return {"sex": self.sex, "isOwner": self.is_owner,
+                "isOP": self.is_op, "isHalfOP": self.is_halfop}
 
 
 class Channel:
@@ -52,6 +59,13 @@ class Channel:
         self.id = None
         self.members = []
         self.last_id = 0  # poll cursor: id of the last message seen
-        self.first_load = True
+        self.latest_time = None
+        self.latest_id = None
         self.idler_last_sent = 0
         self.say_ago_seconds = 0  # Server-side idle time from API
+
+    def advance(self, message):
+        self.last_id = int(message['id'])
+        if message.get('typ') in (0, 10) and message.get('cas'):
+            self.latest_time = message['cas']
+            self.latest_id = self.last_id
