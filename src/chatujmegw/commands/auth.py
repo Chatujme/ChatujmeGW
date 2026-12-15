@@ -1,41 +1,8 @@
 """Login and identity commands: CAP, NICK, USER, PASS, NickServ, REGISTER."""
 
 from .. import config
+from ..capabilities import cap as cap
 from ..util import validate_nick
-
-# Supported IRC capabilities
-SUPPORTED_CAPS = ["away-notify"]
-
-
-def cap(sess, parts, line):
-    """Handle CAP negotiation for modern IRC clients"""
-    if len(parts) < 2:
-        return
-
-    subcmd = parts[1].upper()
-    if subcmd == "LS":
-        # Send supported capabilities
-        caps_str = ' '.join(SUPPORTED_CAPS)
-        sess.send_raw(f":{sess.server_name} CAP * LS :{caps_str}\r\n")
-        sess.cap_negotiating = True
-    elif subcmd == "LIST":
-        # List enabled capabilities
-        caps_str = ' '.join(SUPPORTED_CAPS)
-        sess.send_raw(f":{sess.server_name} CAP * LIST :{caps_str}\r\n")
-    elif subcmd == "REQ":
-        # Handle capability requests
-        caps = ' '.join(parts[2:]).lstrip(':') if len(parts) > 2 else ""
-        requested = caps.split()
-        # Check if all requested caps are supported
-        all_supported = all(c.lstrip('-') in SUPPORTED_CAPS for c in requested)
-        if all_supported:
-            sess.send_raw(f":{sess.server_name} CAP * ACK :{caps}\r\n")
-        else:
-            sess.send_raw(f":{sess.server_name} CAP * NAK :{caps}\r\n")
-    elif subcmd == "END":
-        sess.cap_negotiating = False
-        # If we have credentials and not already logged in, try to login
-        sess.try_login()
 
 
 def nick(sess, parts, line):
